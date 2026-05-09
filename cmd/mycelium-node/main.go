@@ -10,22 +10,31 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/rkt-12/mycelium/internal/cluster"
+	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/server"
 	"github.com/rkt-12/mycelium/internal/store"
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:6380", "address to serve RESP clients on")
+	addr := flag.String("addr", "127.0.0.1:6380", "address to serve on; also this node's id in -peers")
+	peers := flag.String("peers", "", "comma-separated addresses of all cluster nodes, including this one")
+	vnodes := flag.Int("vnodes", ring.DefaultVNodes, "virtual nodes per member on the hash ring")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
+
+	cfg, err := cluster.ParseConfig(*addr, *peers, *vnodes)
+	if err != nil {
+		log.Fatalf("config: %v", err)
+	}
 
 	st := store.New()
 	st.StartSweeper(*sweep)
 	defer st.Close()
 
-	ln, err := net.Listen("tcp", *addr)
+	ln, err := net.Listen("tcp", cfg.Self)
 	if err != nil {
-		log.Fatalf("listen %s: %v", *addr, err)
+		log.Fatalf("listen %s: %v", cfg.Self, err)
 	}
 	srv := server.New(st)
 
@@ -37,7 +46,7 @@ func main() {
 		srv.Close()
 	}()
 
-	log.Printf("mycelium-node serving on %s", ln.Addr())
+	log.Printf("mycelium-node %s serving, cluster of %d: %v", cfg.Self, len(cfg.Peers), cfg.Peers)
 	if err := srv.Serve(ln); err != nil {
 		log.Fatal(err)
 	}

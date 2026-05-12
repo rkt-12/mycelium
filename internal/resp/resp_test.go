@@ -60,6 +60,38 @@ func TestReadRejectsBadInput(t *testing.T) {
 	}
 }
 
+func TestWriteCommandRoundTrip(t *testing.T) {
+	var b bytes.Buffer
+	WriteCommand(&b, [][]byte{[]byte("SET"), []byte("k"), []byte("a\r\nb")})
+	args, err := ReadCommand(bufio.NewReader(&b))
+	if err != nil || join(args) != "SET|k|a\r\nb" {
+		t.Fatalf("got %q, %v", join(args), err)
+	}
+}
+
+func TestReadReply(t *testing.T) {
+	replies := []string{
+		"+OK\r\n",
+		"-ERR boom\r\n",
+		":42\r\n",
+		"$-1\r\n",
+		"$5\r\nhe\r\no\r\n",
+		"*2\r\n$1\r\na\r\n*1\r\n:1\r\n",
+	}
+	r := bufio.NewReader(strings.NewReader(strings.Join(replies, "")))
+	for _, want := range replies {
+		got, err := ReadReply(r)
+		if err != nil || string(got) != want {
+			t.Fatalf("got %q, %v want %q", got, err, want)
+		}
+	}
+	for _, bad := range []string{"?x\r\n", "$-2\r\n", "*x\r\n", "\r\n"} {
+		if _, err := ReadReply(bufio.NewReader(strings.NewReader(bad))); !errors.Is(err, ErrProtocol) {
+			t.Errorf("%q: want protocol error, got %v", bad, err)
+		}
+	}
+}
+
 func TestWriters(t *testing.T) {
 	var b bytes.Buffer
 	WriteSimple(&b, "OK")

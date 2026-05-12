@@ -3,27 +3,46 @@ package server
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
 
+	"github.com/rkt-12/mycelium/internal/cluster"
 	"github.com/rkt-12/mycelium/internal/resp"
+	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/store"
 )
 
+// Cluster tells a node which keys it owns and how to reach the owners of the rest.
+type Cluster struct {
+	Self  string
+	Ring  *ring.Ring
+	Peers *cluster.Peers
+}
+
 type Server struct {
 	st *store.Store
+	cl *Cluster // nil: standalone, serve every key locally
 
 	mu    sync.Mutex
 	ln    net.Listener
 	conns map[net.Conn]struct{}
 }
 
-func New(st *store.Store) *Server {
-	return &Server{st: st, conns: make(map[net.Conn]struct{})}
+func New(st *store.Store, cl *Cluster) *Server {
+	return &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{})}
 }
+
+// fwd prefixes a command a node forwards to the key's owner. The owner runs
+// it locally without re-routing, so a stale ring can never bounce a request
+// between nodes forever.
+const fwd = "FWD"
+
+// keyed lists the commands routed by their first key.
+var keyed = map[string]bool{"GET": true, "SET": true, "DEL": true, "EXISTS": true, "TTL": true, "PTTL": true}
 
 // Serve accepts connections until the listener is closed.
 func (s *Server) Serve(ln net.Listener) error {
@@ -76,7 +95,7 @@ func (s *Server) handle(c net.Conn) {
 			return
 		}
 		if len(args) > 0 {
-			s.exec(w, args)
+			s.dispatch(w, args)
 		}
 		// Batch replies for pipelined commands; flush once the input runs dry.
 		if r.Buffered() == 0 && w.Flush() != nil {
@@ -85,7 +104,60 @@ func (s *Server) handle(c net.Conn) {
 	}
 }
 
-func (s *Server) exec(w *bufio.Writer, a [][]byte) {
+// dispatch runs a command here if this node owns its key, else forwards it.
+func (s *Server) dispatch(w *bufio.Writer, a [][]byte) {
+	cmd := strings.ToUpper(string(a[0]))
+	if cmd == fwd {
+		if len(a) < 2 {
+			resp.WriteError(w, "wrong number of arguments for 'fwd' command")
+			return
+		}
+		s.local(w, a[1:])
+		return
+	}
+	if s.cl == nil || !keyed[cmd] || len(a) < 2 {
+		s.local(w, a)
+		return
+	}
+	if (cmd == "DEL" || cmd == "EXISTS") && len(a) > 2 {
+		s.multiKey(w, a)
+		return
+	}
+	owner := s.cl.Ring.Owner(string(a[1]))
+	if owner == s.cl.Self {
+		s.local(w, a)
+		return
+	}
+	reply, err := s.cl.Peers.Forward(owner, append([][]byte{[]byte(fwd)}, a...))
+	if err != nil {
+		resp.WriteError(w, "owner "+owner+" unreachable: "+err.Error())
+		return
+	}
+	w.Write(reply)
+}
+
+// multiKey splits DEL/EXISTS k1 k2 ... into one routed call per key, since
+// the keys may live on different nodes, and sums the counts.
+func (s *Server) multiKey(w *bufio.Writer, a [][]byte) {
+	var total int64
+	for _, k := range a[1:] {
+		var buf bytes.Buffer
+		bw := bufio.NewWriter(&buf)
+		s.dispatch(bw, [][]byte{a[0], k})
+		bw.Flush()
+		reply := buf.String()
+		n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(reply, ":"), "\r\n"), 10, 64)
+		if err != nil {
+			w.WriteString(reply) // pass the error through
+			return
+		}
+		total += n
+	}
+	resp.WriteInt(w, total)
+}
+
+// local executes a command against this node's store.
+func (s *Server) local(w *bufio.Writer, a [][]byte) {
 	cmd := strings.ToUpper(string(a[0]))
 	switch cmd {
 	case "PING":

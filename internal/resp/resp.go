@@ -64,6 +64,68 @@ func ReadCommand(r *bufio.Reader) ([][]byte, error) {
 	return args, nil
 }
 
+// WriteCommand encodes args as a RESP array, the form clients send commands in.
+func WriteCommand(w io.Writer, args [][]byte) error {
+	b := make([]byte, 0, 64)
+	b = fmt.Appendf(b, "*%d\r\n", len(args))
+	for _, a := range args {
+		b = fmt.Appendf(b, "$%d\r\n", len(a))
+		b = append(b, a...)
+		b = append(b, "\r\n"...)
+	}
+	_, err := w.Write(b)
+	return err
+}
+
+// ReadReply reads one complete reply and returns its raw bytes, so a node
+// can relay a peer's answer to its own client unchanged.
+func ReadReply(r *bufio.Reader) ([]byte, error) {
+	return readReply(r, nil, 0)
+}
+
+func readReply(r *bufio.Reader, out []byte, depth int) ([]byte, error) {
+	if depth > 8 {
+		return nil, fmt.Errorf("%w: reply nested too deep", ErrProtocol)
+	}
+	line, err := readLine(r)
+	if err != nil {
+		return nil, err
+	}
+	if line == "" {
+		return nil, fmt.Errorf("%w: empty reply line", ErrProtocol)
+	}
+	out = append(append(out, line...), "\r\n"...)
+	switch line[0] {
+	case '+', '-', ':':
+		return out, nil
+	case '$':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil || n < -1 || n > MaxBulk {
+			return nil, fmt.Errorf("%w: bad bulk length %q", ErrProtocol, line)
+		}
+		if n == -1 {
+			return out, nil
+		}
+		buf := make([]byte, n+2)
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return nil, err
+		}
+		return append(out, buf...), nil
+	case '*':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil || n < -1 || n > MaxArgs {
+			return nil, fmt.Errorf("%w: bad array length %q", ErrProtocol, line)
+		}
+		for i := 0; i < n; i++ {
+			if out, err = readReply(r, out, depth+1); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	}
+	return nil, fmt.Errorf("%w: unknown reply type %q", ErrProtocol, line)
+}
+
 func readLine(r *bufio.Reader) (string, error) {
 	var sb strings.Builder
 	for {

@@ -20,6 +20,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:6380", "address to serve on; also this node's id in -peers")
 	peers := flag.String("peers", "", "comma-separated addresses of all cluster nodes, including this one")
 	vnodes := flag.Int("vnodes", ring.DefaultVNodes, "virtual nodes per member on the hash ring")
+	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "dial and reply timeout for forwarded requests")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
@@ -36,7 +37,13 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen %s: %v", cfg.Self, err)
 	}
-	srv := server.New(st)
+	peerPool := cluster.NewPeers(*timeout)
+	defer peerPool.Close()
+	srv := server.New(st, &server.Cluster{
+		Self:  cfg.Self,
+		Ring:  ring.New(cfg.Peers, cfg.VNodes),
+		Peers: peerPool,
+	})
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

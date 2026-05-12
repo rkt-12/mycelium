@@ -17,7 +17,7 @@ func start(t *testing.T) (net.Conn, *bufio.Reader) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := New(store.New())
+	srv := New(store.New(), nil)
 	go srv.Serve(ln)
 	t.Cleanup(func() { srv.Close() })
 	c, err := net.Dial("tcp", ln.Addr().String())

@@ -38,9 +38,9 @@ func freeAddr(t *testing.T) string {
 }
 
 // startNode launches a node process and waits until it accepts connections.
-func startNode(t *testing.T, bin, addr string) *exec.Cmd {
+func startNode(t *testing.T, bin, addr string, extra ...string) *exec.Cmd {
 	t.Helper()
-	cmd := exec.Command(bin, "-addr", addr, "-sweep", "20ms")
+	cmd := exec.Command(bin, append([]string{"-addr", addr, "-sweep", "20ms"}, extra...)...)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

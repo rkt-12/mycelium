@@ -1,0 +1,43 @@
+syntax = "proto3";
+
+package mycelium.v1;
+
+option go_package = "github.com/rkt-12/mycelium/internal/rpc/pb/mycelium/v1;pb";
+
+// Node is the internal node-to-node API. Clients use RESP; nodes use this.
+service NodeService {
+  // Get returns a key's stored entry, tombstones included.
+  rpc Get(GetRequest) returns (GetResponse);
+  // Apply stores an entry written by a coordinating node.
+  rpc Apply(ApplyRequest) returns (ApplyResponse);
+}
+
+message Entry {
+  bytes value = 1;
+  // Absolute unix-ms deadline, 0 = never. Absolute so replicas expire together.
+  int64 expire_at_ms = 2;
+  // Write version; higher wins when replicas disagree.
+  int64 version = 3;
+  // A tombstone records a delete so an older write cannot resurrect the key.
+  bool deleted = 4;
+}
+
+message GetRequest {
+  string key = 1;
+}
+
+message GetResponse {
+  bool found = 1;
+  Entry entry = 2;
+}
+
+message ApplyRequest {
+  string key = 1;
+  Entry entry = 2;
+}
+
+message ApplyResponse {
+  bool applied = 1;
+  // Whether a live value was present before this write (DEL's return count).
+  bool had_live = 2;
+}

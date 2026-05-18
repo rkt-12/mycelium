@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -48,14 +49,27 @@ func ParseConfig(self, peers string, vnodes int) (Config, error) {
 	return Config{Self: self, Peers: list, VNodes: vnodes}, nil
 }
 
-// checkAddr requires an explicit host: peers must be able to dial it.
+// BusOffset puts a node's internal gRPC port at its client port + 10000,
+// the same convention Redis Cluster uses for its cluster bus.
+const BusOffset = 10000
+
+// BusAddr returns the node-to-node gRPC address for a node's client address.
+func BusAddr(addr string) string {
+	host, port, _ := net.SplitHostPort(addr) // validated by checkAddr
+	p, _ := strconv.Atoi(port)
+	return net.JoinHostPort(host, strconv.Itoa(p+BusOffset))
+}
+
+// checkAddr requires an explicit host (peers must be able to dial it) and a
+// port low enough to leave room for the bus port.
 func checkAddr(a string) error {
 	host, port, err := net.SplitHostPort(a)
 	if err != nil {
 		return err
 	}
-	if host == "" || port == "" {
-		return fmt.Errorf("address %q needs host and port", a)
+	p, err := strconv.Atoi(port)
+	if host == "" || err != nil || p <= 0 || p+BusOffset > 65535 {
+		return fmt.Errorf("address %q needs a host and a port from 1 to %d", a, 65535-BusOffset)
 	}
 	return nil
 }

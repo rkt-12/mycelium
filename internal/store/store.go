@@ -14,6 +14,15 @@ type entry struct {
 	// expireAt is an absolute unix-ms deadline (0 = never). Absolute, not a
 	// duration, so every replica of a key expires at the same instant.
 	expireAt int64
+	version  int64
+}
+
+// Entry is a key's full state as replicated between nodes.
+type Entry struct {
+	Val      []byte
+	ExpireAt int64 // absolute unix ms, 0 = never
+	Version  int64
+	Deleted  bool
 }
 
 func (e entry) expired(now int64) bool { return e.expireAt != 0 && e.expireAt <= now }
@@ -75,6 +84,34 @@ func (s *Store) Get(k string) (v []byte, expireAt int64, ok bool) {
 		return nil, 0, false
 	}
 	return e.val, e.expireAt, true
+}
+
+// Lookup returns the live entry for k, with its version.
+func (s *Store) Lookup(k string) (Entry, bool) {
+	sh := s.shardFor(k)
+	sh.mu.RLock()
+	e, found := sh.m[k]
+	sh.mu.RUnlock()
+	if !found || e.expired(s.now()) {
+		return Entry{}, false
+	}
+	return Entry{Val: e.val, ExpireAt: e.expireAt, Version: e.version}, true
+}
+
+// Apply stores a replicated entry (or deletes, for Deleted) and reports
+// whether a live value was present before.
+func (s *Store) Apply(k string, e Entry) (hadLive bool) {
+	sh := s.shardFor(k)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	cur, found := sh.m[k]
+	hadLive = found && !cur.expired(s.now())
+	if e.Deleted {
+		delete(sh.m, k)
+	} else {
+		sh.m[k] = entry{val: e.Val, expireAt: e.ExpireAt, version: e.Version}
+	}
+	return hadLive
 }
 
 // Del removes k and reports whether a live value was removed.

@@ -12,6 +12,7 @@ import (
 
 	"github.com/rkt-12/mycelium/internal/cluster"
 	"github.com/rkt-12/mycelium/internal/ring"
+	"github.com/rkt-12/mycelium/internal/rpc"
 	"github.com/rkt-12/mycelium/internal/server"
 	"github.com/rkt-12/mycelium/internal/store"
 )
@@ -37,6 +38,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen %s: %v", cfg.Self, err)
 	}
+	busLn, err := net.Listen("tcp", cluster.BusAddr(cfg.Self))
+	if err != nil {
+		log.Fatalf("listen bus: %v", err)
+	}
+	bus := rpc.NewServer(st)
+	go bus.Serve(busLn)
+	defer bus.Stop()
+
 	peerPool := cluster.NewPeers(*timeout)
 	defer peerPool.Close()
 	srv := server.New(st, &server.Cluster{

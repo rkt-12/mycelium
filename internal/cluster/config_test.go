@@ -22,6 +22,15 @@ func TestParseConfigStandalone(t *testing.T) {
 	}
 }
 
+func TestBusAddr(t *testing.T) {
+	if got := BusAddr("10.0.0.1:6380"); got != "10.0.0.1:16380" {
+		t.Fatalf("BusAddr = %q", got)
+	}
+	if got := BusAddr("[::1]:7000"); got != "[::1]:17000" {
+		t.Fatalf("BusAddr = %q", got)
+	}
+}
+
 func TestParseConfigRejects(t *testing.T) {
 	cases := []struct{ self, peers string }{
 		{"nohost", ""},
@@ -29,6 +38,7 @@ func TestParseConfigRejects(t *testing.T) {
 		{"a:1", "b:2,c:3"}, // self missing
 		{"a:1", "a:1,a:1"}, // duplicate
 		{"a:1", "a:1,bad"}, // malformed peer
+		{"a:60000", ""},    // no room for bus port
 	}
 	for _, tc := range cases {
 		if _, err := ParseConfig(tc.self, tc.peers, 8); err == nil {

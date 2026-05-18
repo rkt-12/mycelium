@@ -37,6 +37,23 @@ func TestSetGetDel(t *testing.T) {
 	}
 }
 
+func TestApplyAndLookup(t *testing.T) {
+	s := New()
+	if s.Apply("k", Entry{Val: []byte("v"), ExpireAt: s.Now() + 1000, Version: 3}) {
+		t.Fatal("Apply on empty key reported a live value")
+	}
+	e, ok := s.Lookup("k")
+	if !ok || string(e.Val) != "v" || e.Version != 3 {
+		t.Fatalf("Lookup = %+v, %v", e, ok)
+	}
+	if !s.Apply("k", Entry{Deleted: true, Version: 4}) {
+		t.Fatal("delete did not report the live value")
+	}
+	if _, ok := s.Lookup("k"); ok {
+		t.Fatal("key present after delete")
+	}
+}
+
 func TestLazyExpiry(t *testing.T) {
 	s := New()
 	now := withClock(s, 1000)

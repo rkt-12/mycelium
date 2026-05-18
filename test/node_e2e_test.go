@@ -4,6 +4,7 @@ package test
 import (
 	"bufio"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os/exec"
 	"path/filepath"
@@ -27,14 +28,26 @@ func buildNode(t *testing.T) string {
 	return bin
 }
 
+// freeAddr picks a client port whose bus port (+10000) is also free.
+// OS-assigned ephemeral ports are too high to leave room for the bus.
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
+	for i := 0; i < 100; i++ {
+		port := 20000 + rand.IntN(25000)
+		a, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			continue
+		}
+		b, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+10000))
+		a.Close()
+		if err != nil {
+			continue
+		}
+		b.Close()
+		return fmt.Sprintf("127.0.0.1:%d", port)
 	}
-	defer ln.Close()
-	return ln.Addr().String()
+	t.Fatal("no free port pair")
+	return ""
 }
 
 // startNode launches a node process and waits until it accepts connections.

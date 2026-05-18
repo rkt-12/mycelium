@@ -1,0 +1,76 @@
+package rpc
+
+import (
+	"net"
+	"testing"
+	"time"
+
+	"github.com/rkt-12/mycelium/internal/store"
+)
+
+func serve(t *testing.T) (string, *store.Store) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := store.New()
+	g := NewServer(st)
+	go g.Serve(ln)
+	t.Cleanup(g.Stop)
+	return ln.Addr().String(), st
+}
+
+func TestApplyAndGet(t *testing.T) {
+	addr, st := serve(t)
+	c := NewClients(time.Second)
+	defer c.Close()
+
+	in := store.Entry{Val: []byte("v"), ExpireAt: st.Now() + 60_000, Version: 7}
+	if had, err := c.Apply(addr, "k", in); err != nil || had {
+		t.Fatalf("Apply = %v, %v", had, err)
+	}
+	got, found, err := c.Get(addr, "k")
+	if err != nil || !found {
+		t.Fatalf("Get = %v, %v", found, err)
+	}
+	if string(got.Val) != "v" || got.ExpireAt != in.ExpireAt || got.Version != 7 {
+		t.Fatalf("Get returned %+v, want %+v", got, in)
+	}
+	// The write landed in the remote node's store.
+	if e, ok := st.Lookup("k"); !ok || e.Version != 7 {
+		t.Fatalf("store holds %+v, %v", e, ok)
+	}
+	if had, _ := c.Apply(addr, "k", store.Entry{Deleted: true, Version: 8}); !had {
+		t.Fatal("delete did not report the live value")
+	}
+	if _, found, _ := c.Get(addr, "k"); found {
+		t.Fatal("key found after delete")
+	}
+}
+
+func TestUnreachablePeerFailsFast(t *testing.T) {
+	ln, _ := net.Listen("tcp", "127.0.0.1:0")
+	addr := ln.Addr().String()
+	ln.Close()
+	c := NewClients(200 * time.Millisecond)
+	defer c.Close()
+	start := time.Now()
+	if _, _, err := c.Get(addr, "k"); err == nil {
+		t.Fatal("Get from dead peer succeeded")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatal("timeout not enforced")
+	}
+}
+
+func TestEntryConversion(t *testing.T) {
+	e := store.Entry{Val: []byte("x"), ExpireAt: 5, Version: 9, Deleted: true}
+	got := FromPB(ToPB(e))
+	if string(got.Val) != "x" || got.ExpireAt != 5 || got.Version != 9 || !got.Deleted {
+		t.Fatalf("round trip = %+v", got)
+	}
+	if z := FromPB(nil); z.Val != nil || z.Version != 0 || z.Deleted {
+		t.Fatal("nil entry should convert to zero value")
+	}
+}

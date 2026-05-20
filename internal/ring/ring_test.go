@@ -46,6 +46,23 @@ func TestOrderIndependentAndDeduped(t *testing.T) {
 	}
 }
 
+func TestReplicas(t *testing.T) {
+	r := New(three, 32)
+	for i := 0; i < 1000; i++ {
+		k := fmt.Sprint("key", i)
+		reps := r.Replicas(k, 2)
+		if len(reps) != 2 || reps[0] != r.Owner(k) || reps[0] == reps[1] {
+			t.Fatalf("Replicas(%s, 2) = %v, owner %s", k, reps, r.Owner(k))
+		}
+		if all := r.Replicas(k, 10); len(all) != 3 {
+			t.Fatalf("Replicas(%s, 10) = %v, want all 3 nodes", k, all)
+		}
+	}
+	if got := New(nil, 0).Replicas("k", 2); len(got) != 0 {
+		t.Fatalf("empty ring Replicas = %v", got)
+	}
+}
+
 func TestWrapAround(t *testing.T) {
 	r := New(three, 8)
 	// A key hashing past the last point must land on the first one.

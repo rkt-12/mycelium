@@ -56,12 +56,34 @@ func (r *Ring) Owner(key string) string {
 	if len(r.points) == 0 {
 		return ""
 	}
+	return r.points[r.search(key)].node
+}
+
+// Replicas returns the n distinct nodes that hold key: its owner first, then
+// the next distinct nodes clockwise. Fewer if the ring has fewer members.
+func (r *Ring) Replicas(key string, n int) []string {
+	n = min(n, len(r.nodes))
+	out := make([]string, 0, n)
+	if n <= 0 {
+		return out
+	}
+	for i, start := 0, r.search(key); len(out) < n; i++ {
+		node := r.points[(start+i)%len(r.points)].node
+		if !slices.Contains(out, node) {
+			out = append(out, node)
+		}
+	}
+	return out
+}
+
+// search finds the first point clockwise from key's hash.
+func (r *Ring) search(key string) int {
 	h := Hash(key)
 	i := sort.Search(len(r.points), func(i int) bool { return r.points[i].hash >= h })
 	if i == len(r.points) {
 		i = 0 // wrap around
 	}
-	return r.points[i].node
+	return i
 }
 
 // Nodes returns the members in sorted order.

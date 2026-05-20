@@ -1,31 +1,37 @@
-// Package server serves a Store to clients over RESP.
+// Package server serves the cache to clients over RESP. The node a client
+// talks to coordinates the request: it reads from and writes to the nodes
+// that hold the key's replicas.
 package server
 
 import (
 	"bufio"
-	"bytes"
 	"errors"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"github.com/rkt-12/mycelium/internal/cluster"
 	"github.com/rkt-12/mycelium/internal/resp"
 	"github.com/rkt-12/mycelium/internal/ring"
+	"github.com/rkt-12/mycelium/internal/rpc"
 	"github.com/rkt-12/mycelium/internal/store"
 )
 
-// Cluster tells a node which keys it owns and how to reach the owners of the rest.
+// Cluster tells a node where each key's replicas live and how to reach them.
 type Cluster struct {
-	Self  string
-	Ring  *ring.Ring
-	Peers *cluster.Peers
+	Self     string
+	Ring     *ring.Ring
+	Replicas int                      // copies of every key, including the owner's
+	Bus      *rpc.Clients             // node-to-node calls
+	BusAddr  func(node string) string // a node's gRPC address
 }
 
 type Server struct {
-	st *store.Store
-	cl *Cluster // nil: standalone, serve every key locally
+	st      *store.Store
+	cl      *Cluster // nil: standalone, every key is local
+	lastVer atomic.Int64
 
 	mu    sync.Mutex
 	ln    net.Listener
@@ -35,14 +41,6 @@ type Server struct {
 func New(st *store.Store, cl *Cluster) *Server {
 	return &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{})}
 }
-
-// fwd prefixes a command a node forwards to the key's owner. The owner runs
-// it locally without re-routing, so a stale ring can never bounce a request
-// between nodes forever.
-const fwd = "FWD"
-
-// keyed lists the commands routed by their first key.
-var keyed = map[string]bool{"GET": true, "SET": true, "DEL": true, "EXISTS": true, "TTL": true, "PTTL": true}
 
 // Serve accepts connections until the listener is closed.
 func (s *Server) Serve(ln net.Listener) error {
@@ -95,7 +93,7 @@ func (s *Server) handle(c net.Conn) {
 			return
 		}
 		if len(args) > 0 {
-			s.dispatch(w, args)
+			s.exec(w, args)
 		}
 		// Batch replies for pipelined commands; flush once the input runs dry.
 		if r.Buffered() == 0 && w.Flush() != nil {
@@ -104,60 +102,7 @@ func (s *Server) handle(c net.Conn) {
 	}
 }
 
-// dispatch runs a command here if this node owns its key, else forwards it.
-func (s *Server) dispatch(w *bufio.Writer, a [][]byte) {
-	cmd := strings.ToUpper(string(a[0]))
-	if cmd == fwd {
-		if len(a) < 2 {
-			resp.WriteError(w, "wrong number of arguments for 'fwd' command")
-			return
-		}
-		s.local(w, a[1:])
-		return
-	}
-	if s.cl == nil || !keyed[cmd] || len(a) < 2 {
-		s.local(w, a)
-		return
-	}
-	if (cmd == "DEL" || cmd == "EXISTS") && len(a) > 2 {
-		s.multiKey(w, a)
-		return
-	}
-	owner := s.cl.Ring.Owner(string(a[1]))
-	if owner == s.cl.Self {
-		s.local(w, a)
-		return
-	}
-	reply, err := s.cl.Peers.Forward(owner, append([][]byte{[]byte(fwd)}, a...))
-	if err != nil {
-		resp.WriteError(w, "owner "+owner+" unreachable: "+err.Error())
-		return
-	}
-	w.Write(reply)
-}
-
-// multiKey splits DEL/EXISTS k1 k2 ... into one routed call per key, since
-// the keys may live on different nodes, and sums the counts.
-func (s *Server) multiKey(w *bufio.Writer, a [][]byte) {
-	var total int64
-	for _, k := range a[1:] {
-		var buf bytes.Buffer
-		bw := bufio.NewWriter(&buf)
-		s.dispatch(bw, [][]byte{a[0], k})
-		bw.Flush()
-		reply := buf.String()
-		n, err := strconv.ParseInt(strings.TrimSuffix(strings.TrimPrefix(reply, ":"), "\r\n"), 10, 64)
-		if err != nil {
-			w.WriteString(reply) // pass the error through
-			return
-		}
-		total += n
-	}
-	resp.WriteInt(w, total)
-}
-
-// local executes a command against this node's store.
-func (s *Server) local(w *bufio.Writer, a [][]byte) {
+func (s *Server) exec(w *bufio.Writer, a [][]byte) {
 	cmd := strings.ToUpper(string(a[0]))
 	switch cmd {
 	case "PING":
@@ -170,33 +115,36 @@ func (s *Server) local(w *bufio.Writer, a [][]byte) {
 		if !arity(w, a, 2) {
 			return
 		}
-		if v, _, ok := s.st.Get(string(a[1])); ok {
-			resp.WriteBulk(w, v)
-		} else {
+		e, ok, err := s.read(string(a[1]))
+		switch {
+		case err != nil:
+			resp.WriteError(w, err.Error())
+		case ok:
+			resp.WriteBulk(w, e.Val)
+		default:
 			resp.WriteNull(w)
 		}
 	case "SET":
 		s.set(w, a)
-	case "DEL":
+	case "DEL", "EXISTS":
 		if len(a) < 2 {
-			resp.WriteError(w, "wrong number of arguments for 'del' command")
+			resp.WriteError(w, "wrong number of arguments for '"+strings.ToLower(cmd)+"' command")
 			return
 		}
 		var n int64
 		for _, k := range a[1:] {
-			if s.st.Del(string(k)) {
-				n++
+			var hit bool
+			var err error
+			if cmd == "DEL" {
+				hit, err = s.write(string(k), store.Entry{Deleted: true, Version: s.nextVersion()})
+			} else {
+				_, hit, err = s.read(string(k))
 			}
-		}
-		resp.WriteInt(w, n)
-	case "EXISTS":
-		if len(a) < 2 {
-			resp.WriteError(w, "wrong number of arguments for 'exists' command")
-			return
-		}
-		var n int64
-		for _, k := range a[1:] {
-			if _, _, ok := s.st.Get(string(k)); ok {
+			if err != nil {
+				resp.WriteError(w, err.Error())
+				return
+			}
+			if hit {
 				n++
 			}
 		}
@@ -205,16 +153,18 @@ func (s *Server) local(w *bufio.Writer, a [][]byte) {
 		if !arity(w, a, 2) {
 			return
 		}
-		_, exp, ok := s.st.Get(string(a[1]))
+		e, ok, err := s.read(string(a[1]))
 		switch {
+		case err != nil:
+			resp.WriteError(w, err.Error())
 		case !ok:
 			resp.WriteInt(w, -2)
-		case exp == 0:
+		case e.ExpireAt == 0:
 			resp.WriteInt(w, -1)
 		case cmd == "PTTL":
-			resp.WriteInt(w, exp-s.st.Now())
+			resp.WriteInt(w, e.ExpireAt-s.st.Now())
 		default:
-			resp.WriteInt(w, (exp-s.st.Now()+999)/1000) // round up like Redis
+			resp.WriteInt(w, (e.ExpireAt-s.st.Now()+999)/1000) // round up like Redis
 		}
 	case "COMMAND":
 		// redis-cli sends COMMAND DOCS on connect; an empty reply keeps it happy.
@@ -251,8 +201,83 @@ func (s *Server) set(w *bufio.Writer, a [][]byte) {
 			return
 		}
 	}
-	s.st.Set(string(a[1]), a[2], exp)
+	// The deadline is fixed here, once, so every replica expires the key together.
+	if _, err := s.write(string(a[1]), store.Entry{Val: a[2], ExpireAt: exp, Version: s.nextVersion()}); err != nil {
+		resp.WriteError(w, err.Error())
+		return
+	}
 	resp.WriteSimple(w, "OK")
+}
+
+// nextVersion returns a strictly increasing write version based on wall time.
+func (s *Server) nextVersion() int64 {
+	for {
+		last, now := s.lastVer.Load(), time.Now().UnixNano()
+		if now <= last {
+			now = last + 1
+		}
+		if s.lastVer.CompareAndSwap(last, now) {
+			return now
+		}
+	}
+}
+
+// replicas returns the nodes holding key, owner first. "" means this node
+// when running standalone.
+func (s *Server) replicas(key string) []string {
+	if s.cl == nil {
+		return []string{""}
+	}
+	return s.cl.Ring.Replicas(key, s.cl.Replicas)
+}
+
+func (s *Server) isSelf(node string) bool { return s.cl == nil || node == s.cl.Self }
+
+// read returns key's live entry from its owner.
+func (s *Server) read(key string) (store.Entry, bool, error) {
+	node := s.replicas(key)[0]
+	if s.isSelf(node) {
+		e, ok := s.st.Lookup(key)
+		return e, ok, nil
+	}
+	e, ok, err := s.cl.Bus.Get(s.cl.BusAddr(node), key)
+	if err != nil {
+		return store.Entry{}, false, errors.New("owner " + node + " unreachable")
+	}
+	return e, ok, nil
+}
+
+// write sends e to every replica of key in parallel. It succeeds if at
+// least one replica stored it, so a single down node never fails a write.
+func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
+	nodes := s.replicas(key)
+	type result struct {
+		had bool
+		err error
+	}
+	results := make(chan result, len(nodes))
+	for _, node := range nodes {
+		go func() {
+			if s.isSelf(node) {
+				results <- result{had: s.st.Apply(key, e)}
+				return
+			}
+			had, err := s.cl.Bus.Apply(s.cl.BusAddr(node), key, e)
+			results <- result{had, err}
+		}()
+	}
+	ok := 0
+	for range nodes {
+		r := <-results
+		if r.err == nil {
+			ok++
+			hadLive = hadLive || r.had
+		}
+	}
+	if ok == 0 {
+		return false, errors.New("no replica of the key is reachable")
+	}
+	return hadLive, nil
 }
 
 func arity(w *bufio.Writer, a [][]byte, n int) bool {

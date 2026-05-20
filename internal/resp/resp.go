@@ -77,8 +77,8 @@ func WriteCommand(w io.Writer, args [][]byte) error {
 	return err
 }
 
-// ReadReply reads one complete reply and returns its raw bytes, so a node
-// can relay a peer's answer to its own client unchanged.
+// ReadReply reads one complete reply and returns its raw bytes, for clients
+// that need a reply framed without interpreting it.
 func ReadReply(r *bufio.Reader) ([]byte, error) {
 	return readReply(r, nil, 0)
 }

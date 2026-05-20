@@ -18,16 +18,20 @@ import (
 )
 
 func main() {
-	addr := flag.String("addr", "127.0.0.1:6380", "address to serve on; also this node's id in -peers")
+	addr := flag.String("addr", "127.0.0.1:6380", "client address; also this node's id in -peers. The node bus listens on port+10000")
 	peers := flag.String("peers", "", "comma-separated addresses of all cluster nodes, including this one")
 	vnodes := flag.Int("vnodes", ring.DefaultVNodes, "virtual nodes per member on the hash ring")
-	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "dial and reply timeout for forwarded requests")
+	replicas := flag.Int("replicas", 2, "copies of every key, including the owner's")
+	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "timeout for calls to other nodes")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
 	cfg, err := cluster.ParseConfig(*addr, *peers, *vnodes)
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	if *replicas < 1 {
+		log.Fatalf("config: replicas must be at least 1, got %d", *replicas)
 	}
 
 	st := store.New()
@@ -46,12 +50,14 @@ func main() {
 	go bus.Serve(busLn)
 	defer bus.Stop()
 
-	peerPool := cluster.NewPeers(*timeout)
-	defer peerPool.Close()
+	clients := rpc.NewClients(*timeout)
+	defer clients.Close()
 	srv := server.New(st, &server.Cluster{
-		Self:  cfg.Self,
-		Ring:  ring.New(cfg.Peers, cfg.VNodes),
-		Peers: peerPool,
+		Self:     cfg.Self,
+		Ring:     ring.New(cfg.Peers, cfg.VNodes),
+		Replicas: *replicas,
+		Bus:      clients,
+		BusAddr:  cluster.BusAddr,
 	})
 
 	sig := make(chan os.Signal, 1)
@@ -62,7 +68,7 @@ func main() {
 		srv.Close()
 	}()
 
-	log.Printf("mycelium-node %s serving, cluster of %d: %v", cfg.Self, len(cfg.Peers), cfg.Peers)
+	log.Printf("mycelium-node %s serving, %d replicas, cluster of %d: %v", cfg.Self, *replicas, len(cfg.Peers), cfg.Peers)
 	if err := srv.Serve(ln); err != nil {
 		log.Fatal(err)
 	}

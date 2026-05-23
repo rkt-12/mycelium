@@ -44,8 +44,9 @@ func TestApplyAndGet(t *testing.T) {
 	if had, _ := c.Apply(addr, "k", store.Entry{Deleted: true, Version: 8}); !had {
 		t.Fatal("delete did not report the live value")
 	}
-	if _, found, _ := c.Get(addr, "k"); found {
-		t.Fatal("key found after delete")
+	// Get returns the tombstone so callers can compare versions.
+	if e, found, _ := c.Get(addr, "k"); !found || !e.Deleted || e.Version != 8 {
+		t.Fatalf("Get after delete = %+v, %v; want tombstone v8", e, found)
 	}
 }
 

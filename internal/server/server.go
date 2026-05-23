@@ -209,7 +209,11 @@ func (s *Server) set(w *bufio.Writer, a [][]byte) {
 	resp.WriteSimple(w, "OK")
 }
 
-// nextVersion returns a strictly increasing write version based on wall time.
+// nextVersion returns a strictly increasing write version based on wall
+// time. Replicas keep the highest version, so concurrent writes through
+// different nodes resolve to the same winner everywhere (last write wins).
+// shortcut: wall clocks across nodes can skew, so "last" is approximate;
+// upgrade to hybrid logical clocks if writes to one key race across nodes.
 func (s *Server) nextVersion() int64 {
 	for {
 		last, now := s.lastVer.Load(), time.Now().UnixNano()
@@ -233,18 +237,26 @@ func (s *Server) replicas(key string) []string {
 
 func (s *Server) isSelf(node string) bool { return s.cl == nil || node == s.cl.Self }
 
-// read returns key's live entry from its owner.
+// read returns key's live entry from the first reachable replica, owner
+// first. A down owner costs one failed call, not a failed request.
 func (s *Server) read(key string) (store.Entry, bool, error) {
-	node := s.replicas(key)[0]
-	if s.isSelf(node) {
-		e, ok := s.st.Lookup(key)
-		return e, ok, nil
+	for _, node := range s.replicas(key) {
+		var e store.Entry
+		var found bool
+		if s.isSelf(node) {
+			e, found = s.st.Raw(key)
+		} else {
+			var err error
+			if e, found, err = s.cl.Bus.Get(s.cl.BusAddr(node), key); err != nil {
+				continue
+			}
+		}
+		if found && e.Live(s.st.Now()) {
+			return e, true, nil
+		}
+		return store.Entry{}, false, nil
 	}
-	e, ok, err := s.cl.Bus.Get(s.cl.BusAddr(node), key)
-	if err != nil {
-		return store.Entry{}, false, errors.New("owner " + node + " unreachable")
-	}
-	return e, ok, nil
+	return store.Entry{}, false, errors.New("no replica of the key is reachable")
 }
 
 // write sends e to every replica of key in parallel. It succeeds if at
@@ -259,7 +271,8 @@ func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 	for _, node := range nodes {
 		go func() {
 			if s.isSelf(node) {
-				results <- result{had: s.st.Apply(key, e)}
+				_, had := s.st.Apply(key, e)
+				results <- result{had: had}
 				return
 			}
 			had, err := s.cl.Bus.Apply(s.cl.BusAddr(node), key, e)

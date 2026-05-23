@@ -28,7 +28,7 @@ func NewServer(st *store.Store) *grpc.Server {
 }
 
 func (s *Service) Get(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
-	e, ok := s.St.Lookup(r.Key)
+	e, ok := s.St.Raw(r.Key) // tombstones too: the caller compares versions
 	if !ok {
 		return &pb.GetResponse{}, nil
 	}
@@ -36,8 +36,8 @@ func (s *Service) Get(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, err
 }
 
 func (s *Service) Apply(_ context.Context, r *pb.ApplyRequest) (*pb.ApplyResponse, error) {
-	had := s.St.Apply(r.Key, FromPB(r.Entry))
-	return &pb.ApplyResponse{Applied: true, HadLive: had}, nil
+	applied, had := s.St.Apply(r.Key, FromPB(r.Entry))
+	return &pb.ApplyResponse{Applied: applied, HadLive: had}, nil
 }
 
 func ToPB(e store.Entry) *pb.Entry {
@@ -79,7 +79,8 @@ func (c *Clients) client(addr string) (pb.NodeServiceClient, error) {
 	return pb.NewNodeServiceClient(cc), nil
 }
 
-// Get fetches key's entry from the node whose bus listens on addr.
+// Get fetches key's raw entry, tombstone or expired entry included, from
+// the node whose bus listens on addr.
 func (c *Clients) Get(addr, key string) (store.Entry, bool, error) {
 	cl, err := c.client(addr)
 	if err != nil {

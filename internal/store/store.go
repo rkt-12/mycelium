@@ -1,4 +1,6 @@
-// Package store is a sharded in-memory key/value store with TTL expiry.
+// Package store is a sharded in-memory key/value store with TTL expiry and
+// versioned last-write-wins updates, so replicas converge whatever order
+// writes arrive in.
 package store
 
 import (
@@ -9,31 +11,37 @@ import (
 
 const nShards = 64
 
-type entry struct {
-	val []byte
-	// expireAt is an absolute unix-ms deadline (0 = never). Absolute, not a
-	// duration, so every replica of a key expires at the same instant.
-	expireAt int64
-	version  int64
-}
+// DefaultGrace is how long dead entries (expired or deleted) keep their
+// version after dying. A replicated write delayed longer than this could
+// resurrect a key.
+const DefaultGrace = 30 * time.Second
 
 // Entry is a key's full state as replicated between nodes.
 type Entry struct {
-	Val      []byte
-	ExpireAt int64 // absolute unix ms, 0 = never
-	Version  int64
-	Deleted  bool
+	Val []byte
+	// ExpireAt is an absolute unix-ms deadline (0 = never). Absolute, not a
+	// duration, so every replica of a key expires at the same instant.
+	ExpireAt int64
+	// Version orders writes: a replica keeps the highest version it has seen.
+	Version int64
+	// Deleted marks a tombstone, which outranks older writes like any value.
+	Deleted bool
 }
 
-func (e entry) expired(now int64) bool { return e.expireAt != 0 && e.expireAt <= now }
+// Live reports whether e holds a readable value at time now.
+func (e Entry) Live(now int64) bool {
+	return !e.Deleted && (e.ExpireAt == 0 || e.ExpireAt > now)
+}
 
 type shard struct {
 	mu sync.RWMutex
-	m  map[string]entry
+	m  map[string]Entry
 }
 
 // Store splits keys over shards so writers on different keys rarely contend.
 type Store struct {
+	Grace time.Duration
+
 	shards    [nShards]shard
 	now       func() int64
 	stop      chan struct{}
@@ -41,9 +49,13 @@ type Store struct {
 }
 
 func New() *Store {
-	s := &Store{now: func() int64 { return time.Now().UnixMilli() }, stop: make(chan struct{})}
+	s := &Store{
+		Grace: DefaultGrace,
+		now:   func() int64 { return time.Now().UnixMilli() },
+		stop:  make(chan struct{}),
+	}
 	for i := range s.shards {
-		s.shards[i].m = make(map[string]entry)
+		s.shards[i].m = make(map[string]Entry)
 	}
 	return s
 }
@@ -57,85 +69,54 @@ func (s *Store) shardFor(k string) *shard {
 // Now returns the store's clock in unix ms.
 func (s *Store) Now() int64 { return s.now() }
 
-// Set stores v under k. expireAt is an absolute unix-ms deadline, 0 for none.
-func (s *Store) Set(k string, v []byte, expireAt int64) {
-	sh := s.shardFor(k)
-	sh.mu.Lock()
-	sh.m[k] = entry{val: v, expireAt: expireAt}
-	sh.mu.Unlock()
-}
-
-// Get returns the live value for k and its expiry. Expired keys are removed.
-func (s *Store) Get(k string) (v []byte, expireAt int64, ok bool) {
+// Raw returns whatever is stored for k, including tombstones and expired
+// entries still within their grace period.
+func (s *Store) Raw(k string) (Entry, bool) {
 	sh := s.shardFor(k)
 	sh.mu.RLock()
-	e, found := sh.m[k]
+	e, ok := sh.m[k]
 	sh.mu.RUnlock()
-	if !found {
-		return nil, 0, false
-	}
-	if now := s.now(); e.expired(now) {
-		sh.mu.Lock()
-		// Recheck under the write lock: a concurrent Set may have replaced it.
-		if cur, ok := sh.m[k]; ok && cur.expired(now) {
-			delete(sh.m, k)
-		}
-		sh.mu.Unlock()
-		return nil, 0, false
-	}
-	return e.val, e.expireAt, true
+	return e, ok
 }
 
-// Lookup returns the live entry for k, with its version.
+// Lookup returns k's entry if it holds a live value.
 func (s *Store) Lookup(k string) (Entry, bool) {
-	sh := s.shardFor(k)
-	sh.mu.RLock()
-	e, found := sh.m[k]
-	sh.mu.RUnlock()
-	if !found || e.expired(s.now()) {
+	e, ok := s.Raw(k)
+	if !ok || !e.Live(s.now()) {
 		return Entry{}, false
 	}
-	return Entry{Val: e.val, ExpireAt: e.expireAt, Version: e.version}, true
+	return e, true
 }
 
-// Apply stores a replicated entry (or deletes, for Deleted) and reports
-// whether a live value was present before.
-func (s *Store) Apply(k string, e Entry) (hadLive bool) {
+// Apply stores e unless k already holds an equal or newer version. It
+// reports whether e was stored and whether k held a live value before.
+func (s *Store) Apply(k string, e Entry) (applied, hadLive bool) {
+	now := s.now()
+	if e.Deleted {
+		e.Val, e.ExpireAt = nil, now // the tombstone's grace period starts now
+	}
 	sh := s.shardFor(k)
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	cur, found := sh.m[k]
-	hadLive = found && !cur.expired(s.now())
-	if e.Deleted {
-		delete(sh.m, k)
-	} else {
-		sh.m[k] = entry{val: e.Val, expireAt: e.ExpireAt, version: e.Version}
+	hadLive = found && cur.Live(now)
+	if found && cur.Version >= e.Version {
+		return false, hadLive
 	}
-	return hadLive
+	sh.m[k] = e
+	return true, hadLive
 }
 
-// Del removes k and reports whether a live value was removed.
-func (s *Store) Del(k string) bool {
-	sh := s.shardFor(k)
-	sh.mu.Lock()
-	defer sh.mu.Unlock()
-	e, found := sh.m[k]
-	if !found {
-		return false
-	}
-	delete(sh.m, k)
-	return !e.expired(s.now())
-}
-
-// Sweep deletes every expired key. Lazy expiry alone would leak keys that
-// are never read again.
+// Sweep removes entries that have been dead for longer than Grace. Readers
+// never see dead entries; sweeping just frees their memory.
 func (s *Store) Sweep() int {
-	now, n := s.now(), 0
+	cutoff, n := s.now()-s.Grace.Milliseconds(), 0
 	for i := range s.shards {
 		sh := &s.shards[i]
 		sh.mu.Lock()
 		for k, e := range sh.m {
-			if e.expired(now) {
+			// A tombstone's ExpireAt is when it was deleted.
+			if (e.Deleted || e.ExpireAt != 0) && e.ExpireAt <= cutoff {
 				delete(sh.m, k)
 				n++
 			}
@@ -163,7 +144,7 @@ func (s *Store) StartSweeper(every time.Duration) {
 
 func (s *Store) Close() { s.closeOnce.Do(func() { close(s.stop) }) }
 
-// Len counts stored keys, including expired ones not yet swept.
+// Len counts stored entries, dead ones not yet swept included.
 func (s *Store) Len() int {
 	n := 0
 	for i := range s.shards {

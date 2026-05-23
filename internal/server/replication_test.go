@@ -158,3 +158,64 @@ func TestWriteSurvivesDownReplica(t *testing.T) {
 		t.Fatal("live replica missed the write")
 	}
 }
+
+// With the owner down, reads fall back to the next replica.
+func TestReadFallsBackWhenPrimaryDown(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 2)
+	keys := make([]string, 40)
+	for i := range keys {
+		keys[i] = fmt.Sprint("key", i)
+		nodes[0].do(t, "SET", keys[i], "v"+keys[i])
+	}
+	victim := nodes[1]
+	victim.stop()
+	for _, coord := range []*testNode{nodes[0], nodes[2]} {
+		for _, k := range keys {
+			want := fmt.Sprintf("$%d\r\nv%s\r\n", len(k)+1, k)
+			if got := coord.do(t, "GET", k); got != want {
+				t.Fatalf("GET %s (owner %s, %s down) via %s = %q",
+					k, rg.Owner(k), victim.addr, coord.addr, got)
+			}
+		}
+	}
+}
+
+// Writes to one key racing through different coordinators leave every
+// replica holding the same winner.
+func TestConcurrentWritersConverge(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 3)
+	conns := make([]*testNode, 3)
+	for i, n := range nodes {
+		c, err := net.Dial("tcp", n.addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		conns[i] = &testNode{addr: n.addr, c: c, r: bufio.NewReader(c)}
+	}
+	done := make(chan struct{})
+	for i, c := range conns {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 50; j++ {
+				c.c.Write([]byte(cmd("SET", "hot", fmt.Sprintf("w%d-%d", i, j))))
+				c.r.ReadString('\n')
+			}
+		}()
+	}
+	for range conns {
+		<-done
+	}
+	var first store.Entry
+	for i, addr := range rg.Replicas("hot", 3) {
+		e, ok := byAddr(nodes, addr).st.Lookup("hot")
+		if !ok {
+			t.Fatalf("%s lost the key", addr)
+		}
+		if i == 0 {
+			first = e
+		} else if e.Version != first.Version || string(e.Val) != string(first.Val) {
+			t.Fatalf("replicas diverged: %s=%q@%d vs %q@%d", addr, e.Val, e.Version, first.Val, first.Version)
+		}
+	}
+}

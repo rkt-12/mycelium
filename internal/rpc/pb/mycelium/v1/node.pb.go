@@ -293,6 +293,86 @@ func (x *ApplyResponse) GetHadLive() bool {
 	return false
 }
 
+type PingRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	From          string                 `protobuf:"bytes,1,opt,name=from,proto3" json:"from,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PingRequest) Reset() {
+	*x = PingRequest{}
+	mi := &file_mycelium_v1_node_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PingRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PingRequest) ProtoMessage() {}
+
+func (x *PingRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_mycelium_v1_node_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PingRequest.ProtoReflect.Descriptor instead.
+func (*PingRequest) Descriptor() ([]byte, []int) {
+	return file_mycelium_v1_node_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *PingRequest) GetFrom() string {
+	if x != nil {
+		return x.From
+	}
+	return ""
+}
+
+type PingResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *PingResponse) Reset() {
+	*x = PingResponse{}
+	mi := &file_mycelium_v1_node_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PingResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PingResponse) ProtoMessage() {}
+
+func (x *PingResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_mycelium_v1_node_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PingResponse.ProtoReflect.Descriptor instead.
+func (*PingResponse) Descriptor() ([]byte, []int) {
+	return file_mycelium_v1_node_proto_rawDescGZIP(), []int{6}
+}
+
 var File_mycelium_v1_node_proto protoreflect.FileDescriptor
 
 const file_mycelium_v1_node_proto_rawDesc = "" +
@@ -315,10 +395,14 @@ const file_mycelium_v1_node_proto_rawDesc = "" +
 	"\x05entry\x18\x02 \x01(\v2\x12.mycelium.v1.EntryR\x05entry\"D\n" +
 	"\rApplyResponse\x12\x18\n" +
 	"\aapplied\x18\x01 \x01(\bR\aapplied\x12\x19\n" +
-	"\bhad_live\x18\x02 \x01(\bR\ahadLive2\x87\x01\n" +
+	"\bhad_live\x18\x02 \x01(\bR\ahadLive\"!\n" +
+	"\vPingRequest\x12\x12\n" +
+	"\x04from\x18\x01 \x01(\tR\x04from\"\x0e\n" +
+	"\fPingResponse2\xc4\x01\n" +
 	"\vNodeService\x128\n" +
 	"\x03Get\x12\x17.mycelium.v1.GetRequest\x1a\x18.mycelium.v1.GetResponse\x12>\n" +
-	"\x05Apply\x12\x19.mycelium.v1.ApplyRequest\x1a\x1a.mycelium.v1.ApplyResponseB;Z9github.com/rkt-12/mycelium/internal/rpc/pb/mycelium/v1;pbb\x06proto3"
+	"\x05Apply\x12\x19.mycelium.v1.ApplyRequest\x1a\x1a.mycelium.v1.ApplyResponse\x12;\n" +
+	"\x04Ping\x12\x18.mycelium.v1.PingRequest\x1a\x19.mycelium.v1.PingResponseB;Z9github.com/rkt-12/mycelium/internal/rpc/pb/mycelium/v1;pbb\x06proto3"
 
 var (
 	file_mycelium_v1_node_proto_rawDescOnce sync.Once
@@ -332,23 +416,27 @@ func file_mycelium_v1_node_proto_rawDescGZIP() []byte {
 	return file_mycelium_v1_node_proto_rawDescData
 }
 
-var file_mycelium_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_mycelium_v1_node_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_mycelium_v1_node_proto_goTypes = []any{
 	(*Entry)(nil),         // 0: mycelium.v1.Entry
 	(*GetRequest)(nil),    // 1: mycelium.v1.GetRequest
 	(*GetResponse)(nil),   // 2: mycelium.v1.GetResponse
 	(*ApplyRequest)(nil),  // 3: mycelium.v1.ApplyRequest
 	(*ApplyResponse)(nil), // 4: mycelium.v1.ApplyResponse
+	(*PingRequest)(nil),   // 5: mycelium.v1.PingRequest
+	(*PingResponse)(nil),  // 6: mycelium.v1.PingResponse
 }
 var file_mycelium_v1_node_proto_depIdxs = []int32{
 	0, // 0: mycelium.v1.GetResponse.entry:type_name -> mycelium.v1.Entry
 	0, // 1: mycelium.v1.ApplyRequest.entry:type_name -> mycelium.v1.Entry
 	1, // 2: mycelium.v1.NodeService.Get:input_type -> mycelium.v1.GetRequest
 	3, // 3: mycelium.v1.NodeService.Apply:input_type -> mycelium.v1.ApplyRequest
-	2, // 4: mycelium.v1.NodeService.Get:output_type -> mycelium.v1.GetResponse
-	4, // 5: mycelium.v1.NodeService.Apply:output_type -> mycelium.v1.ApplyResponse
-	4, // [4:6] is the sub-list for method output_type
-	2, // [2:4] is the sub-list for method input_type
+	5, // 4: mycelium.v1.NodeService.Ping:input_type -> mycelium.v1.PingRequest
+	2, // 5: mycelium.v1.NodeService.Get:output_type -> mycelium.v1.GetResponse
+	4, // 6: mycelium.v1.NodeService.Apply:output_type -> mycelium.v1.ApplyResponse
+	6, // 7: mycelium.v1.NodeService.Ping:output_type -> mycelium.v1.PingResponse
+	5, // [5:8] is the sub-list for method output_type
+	2, // [2:5] is the sub-list for method input_type
 	2, // [2:2] is the sub-list for extension type_name
 	2, // [2:2] is the sub-list for extension extendee
 	0, // [0:2] is the sub-list for field type_name
@@ -365,7 +453,7 @@ func file_mycelium_v1_node_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_mycelium_v1_node_proto_rawDesc), len(file_mycelium_v1_node_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

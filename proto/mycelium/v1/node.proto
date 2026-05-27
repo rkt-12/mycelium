@@ -10,6 +10,8 @@ service NodeService {
   rpc Get(GetRequest) returns (GetResponse);
   // Apply stores an entry written by a coordinating node.
   rpc Apply(ApplyRequest) returns (ApplyResponse);
+  // Ping is the failure detector's liveness probe.
+  rpc Ping(PingRequest) returns (PingResponse);
 }
 
 message Entry {
@@ -41,3 +43,9 @@ message ApplyResponse {
   // Whether a live value was present before this write (DEL's return count).
   bool had_live = 2;
 }
+
+message PingRequest {
+  string from = 1;
+}
+
+message PingResponse {}

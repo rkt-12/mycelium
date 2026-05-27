@@ -40,6 +40,10 @@ func (s *Service) Apply(_ context.Context, r *pb.ApplyRequest) (*pb.ApplyRespons
 	return &pb.ApplyResponse{Applied: applied, HadLive: had}, nil
 }
 
+func (s *Service) Ping(context.Context, *pb.PingRequest) (*pb.PingResponse, error) {
+	return &pb.PingResponse{}, nil
+}
+
 func ToPB(e store.Entry) *pb.Entry {
 	return &pb.Entry{Value: e.Val, ExpireAtMs: e.ExpireAt, Version: e.Version, Deleted: e.Deleted}
 }
@@ -109,6 +113,26 @@ func (c *Clients) Apply(addr, key string, e store.Entry) (hadLive bool, err erro
 	}
 	return r.HadLive, nil
 }
+
+// Ping probes the node whose bus listens on addr.
+func (c *Clients) Ping(addr string) error {
+	cl, err := c.client(addr)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
+	defer cancel()
+	_, err = cl.Ping(ctx, &pb.PingRequest{})
+	return err
+}
+
+// Transport lets the failure detector probe nodes by id over the bus.
+type Transport struct {
+	Clients *Clients
+	BusAddr func(node string) string
+}
+
+func (t Transport) Ping(node string) error { return t.Clients.Ping(t.BusAddr(node)) }
 
 func (c *Clients) Close() {
 	c.mu.Lock()

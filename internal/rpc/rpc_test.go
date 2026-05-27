@@ -75,3 +75,13 @@ func TestEntryConversion(t *testing.T) {
 		t.Fatal("nil entry should convert to zero value")
 	}
 }
+
+func TestPing(t *testing.T) {
+	addr, _ := serve(t)
+	c := NewClients(time.Second)
+	defer c.Close()
+	tr := Transport{Clients: c, BusAddr: func(string) string { return addr }}
+	if err := tr.Ping("node-a"); err != nil {
+		t.Fatalf("Ping = %v", err)
+	}
+}

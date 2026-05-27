@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/rkt-12/mycelium/internal/cluster"
+	"github.com/rkt-12/mycelium/internal/membership"
 	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/rpc"
 	"github.com/rkt-12/mycelium/internal/server"
@@ -23,6 +24,8 @@ func main() {
 	vnodes := flag.Int("vnodes", ring.DefaultVNodes, "virtual nodes per member on the hash ring")
 	replicas := flag.Int("replicas", 2, "copies of every key, including the owner's")
 	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "timeout for calls to other nodes")
+	probe := flag.Duration("probe-interval", 200*time.Millisecond, "how often peers are probed for liveness")
+	deadAfter := flag.Duration("dead-after", 1500*time.Millisecond, "silence after which a peer is declared dead")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
@@ -59,6 +62,13 @@ func main() {
 		Bus:      clients,
 		BusAddr:  cluster.BusAddr,
 	})
+
+	members := membership.New(cfg.Self, cfg.Peers,
+		rpc.Transport{Clients: clients, BusAddr: cluster.BusAddr},
+		membership.Config{Interval: *probe, Timeout: *deadAfter})
+	members.OnChange(func(alive []string) { log.Printf("membership changed, alive: %v", alive) })
+	members.Start()
+	defer members.Stop()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

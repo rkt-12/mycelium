@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/rkt-12/mycelium/internal/membership"
 	"github.com/rkt-12/mycelium/internal/store"
 )
 
@@ -15,7 +16,7 @@ func serve(t *testing.T) (string, *store.Store) {
 		t.Fatal(err)
 	}
 	st := store.New()
-	g := NewServer(st)
+	g := NewServer(st, fixedGossip{})
 	go g.Serve(ln)
 	t.Cleanup(g.Stop)
 	return ln.Addr().String(), st
@@ -76,12 +77,46 @@ func TestEntryConversion(t *testing.T) {
 	}
 }
 
-func TestPing(t *testing.T) {
+// fixedGossip answers every probe with one known member.
+type fixedGossip struct{}
+
+var peerB = membership.Member{Addr: "b:1", State: membership.Suspect, Incarnation: 42}
+
+func (fixedGossip) HandlePing([]membership.Member) []membership.Member {
+	return []membership.Member{peerB}
+}
+
+func (fixedGossip) HandlePingReq(target string, _ []membership.Member) (bool, []membership.Member) {
+	return target == "b:1", []membership.Member{peerB}
+}
+
+func TestPingAndPingReqCarryGossip(t *testing.T) {
 	addr, _ := serve(t)
 	c := NewClients(time.Second)
 	defer c.Close()
 	tr := Transport{Clients: c, BusAddr: func(string) string { return addr }}
-	if err := tr.Ping("node-a"); err != nil {
-		t.Fatalf("Ping = %v", err)
+
+	reply, err := tr.Ping("node-a", []membership.Member{{Addr: "a:1", State: membership.Dead, Incarnation: 7}})
+	if err != nil || len(reply) != 1 || reply[0] != peerB {
+		t.Fatalf("Ping = %+v, %v", reply, err)
+	}
+	ack, reply, err := tr.PingReq("node-a", "b:1", nil)
+	if err != nil || !ack || reply[0] != peerB {
+		t.Fatalf("PingReq = %v, %+v, %v", ack, reply, err)
+	}
+	if ack, _, _ := tr.PingReq("node-a", "c:1", nil); ack {
+		t.Fatal("PingReq acked an unreachable target")
+	}
+}
+
+func TestMemberConversionRoundTrip(t *testing.T) {
+	in := []membership.Member{
+		{Addr: "a:1", State: membership.Alive, Incarnation: 1},
+		{Addr: "b:1", State: membership.Suspect, Incarnation: 2},
+		{Addr: "c:1", State: membership.Dead, Incarnation: 3},
+	}
+	out := membersFromPB(membersToPB(in))
+	if len(out) != 3 || out[0] != in[0] || out[1] != in[1] || out[2] != in[2] {
+		t.Fatalf("round trip = %+v", out)
 	}
 }

@@ -10,21 +10,29 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 
+	"github.com/rkt-12/mycelium/internal/membership"
 	pb "github.com/rkt-12/mycelium/internal/rpc/pb/mycelium/v1"
 	"github.com/rkt-12/mycelium/internal/store"
 )
 
-// Service serves a node's store to its peers.
-type Service struct {
-	pb.UnimplementedNodeServiceServer
-	St *store.Store
+// Gossiper is the failure detector's side of the Ping and PingReq RPCs.
+type Gossiper interface {
+	HandlePing(gossip []membership.Member) []membership.Member
+	HandlePingReq(target string, gossip []membership.Member) (bool, []membership.Member)
 }
 
-// NewServer returns a gRPC server exposing st.
-func NewServer(st *store.Store) *grpc.Server {
-	g := grpc.NewServer()
-	pb.RegisterNodeServiceServer(g, &Service{St: st})
-	return g
+// Service serves a node's store and failure detector to its peers.
+type Service struct {
+	pb.UnimplementedNodeServiceServer
+	St     *store.Store
+	Gossip Gossiper
+}
+
+// NewServer returns a gRPC server exposing st and g.
+func NewServer(st *store.Store, g Gossiper) *grpc.Server {
+	srv := grpc.NewServer()
+	pb.RegisterNodeServiceServer(srv, &Service{St: st, Gossip: g})
+	return srv
 }
 
 func (s *Service) Get(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, error) {
@@ -40,8 +48,34 @@ func (s *Service) Apply(_ context.Context, r *pb.ApplyRequest) (*pb.ApplyRespons
 	return &pb.ApplyResponse{Applied: applied, HadLive: had}, nil
 }
 
-func (s *Service) Ping(context.Context, *pb.PingRequest) (*pb.PingResponse, error) {
-	return &pb.PingResponse{}, nil
+func (s *Service) Ping(_ context.Context, r *pb.PingRequest) (*pb.PingResponse, error) {
+	return &pb.PingResponse{Gossip: membersToPB(s.Gossip.HandlePing(membersFromPB(r.Gossip)))}, nil
+}
+
+func (s *Service) PingReq(_ context.Context, r *pb.PingReqRequest) (*pb.PingReqResponse, error) {
+	ack, g := s.Gossip.HandlePingReq(r.Target, membersFromPB(r.Gossip))
+	return &pb.PingReqResponse{Ack: ack, Gossip: membersToPB(g)}, nil
+}
+
+func membersToPB(ms []membership.Member) []*pb.Member {
+	out := make([]*pb.Member, len(ms))
+	for i, m := range ms {
+		// MemberState shifts by one: proto reserves 0 for UNSPECIFIED.
+		out[i] = &pb.Member{Addr: m.Addr, State: pb.MemberState(m.State + 1), Incarnation: m.Incarnation}
+	}
+	return out
+}
+
+// membersFromPB drops entries with an unknown state rather than guess.
+func membersFromPB(ms []*pb.Member) []membership.Member {
+	out := make([]membership.Member, 0, len(ms))
+	for _, m := range ms {
+		if m.State < pb.MemberState_MEMBER_STATE_ALIVE || m.State > pb.MemberState_MEMBER_STATE_DEAD || m.Addr == "" {
+			continue
+		}
+		out = append(out, membership.Member{Addr: m.Addr, State: membership.State(m.State - 1), Incarnation: m.Incarnation})
+	}
+	return out
 }
 
 func ToPB(e store.Entry) *pb.Entry {
@@ -114,25 +148,50 @@ func (c *Clients) Apply(addr, key string, e store.Entry) (hadLive bool, err erro
 	return r.HadLive, nil
 }
 
-// Ping probes the node whose bus listens on addr.
-func (c *Clients) Ping(addr string) error {
+// Ping probes the node whose bus listens on addr, exchanging gossip.
+func (c *Clients) Ping(addr string, gossip []membership.Member) ([]membership.Member, error) {
 	cl, err := c.client(addr)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout)
 	defer cancel()
-	_, err = cl.Ping(ctx, &pb.PingRequest{})
-	return err
+	r, err := cl.Ping(ctx, &pb.PingRequest{Gossip: membersToPB(gossip)})
+	if err != nil {
+		return nil, err
+	}
+	return membersFromPB(r.Gossip), nil
 }
 
-// Transport lets the failure detector probe nodes by id over the bus.
+// PingReq asks the node at addr to probe target for us.
+func (c *Clients) PingReq(addr, target string, gossip []membership.Member) (bool, []membership.Member, error) {
+	cl, err := c.client(addr)
+	if err != nil {
+		return false, nil, err
+	}
+	// The helper needs time for its own ping to target.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*c.Timeout)
+	defer cancel()
+	r, err := cl.PingReq(ctx, &pb.PingReqRequest{Target: target, Gossip: membersToPB(gossip)})
+	if err != nil {
+		return false, nil, err
+	}
+	return r.Ack, membersFromPB(r.Gossip), nil
+}
+
+// Transport lets the failure detector reach nodes by id over the bus.
 type Transport struct {
 	Clients *Clients
 	BusAddr func(node string) string
 }
 
-func (t Transport) Ping(node string) error { return t.Clients.Ping(t.BusAddr(node)) }
+func (t Transport) Ping(node string, g []membership.Member) ([]membership.Member, error) {
+	return t.Clients.Ping(t.BusAddr(node), g)
+}
+
+func (t Transport) PingReq(via, target string, g []membership.Member) (bool, []membership.Member, error) {
+	return t.Clients.PingReq(t.BusAddr(via), target, g)
+}
 
 func (c *Clients) Close() {
 	c.mu.Lock()

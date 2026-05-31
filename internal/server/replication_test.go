@@ -49,7 +49,7 @@ func startCluster(t *testing.T, n, replicas int) ([]*testNode, *ring.Ring) {
 			Self: addrs[i], Ring: rg, Replicas: replicas, Bus: bus,
 			BusAddr: func(node string) string { return busOf[node] },
 		})
-		g := rpc.NewServer(st)
+		g := rpc.NewServer(st, nil)
 		go srv.Serve(lns[i])
 		go g.Serve(busLns[i])
 		c, err := net.Dial("tcp", addrs[i])

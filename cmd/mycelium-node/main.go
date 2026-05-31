@@ -25,7 +25,7 @@ func main() {
 	replicas := flag.Int("replicas", 2, "copies of every key, including the owner's")
 	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "timeout for calls to other nodes")
 	probe := flag.Duration("probe-interval", 200*time.Millisecond, "how often peers are probed for liveness")
-	deadAfter := flag.Duration("dead-after", 1500*time.Millisecond, "silence after which a peer is declared dead")
+	suspectFor := flag.Duration("suspect-timeout", time.Second, "how long a suspected peer has to refute before it is declared dead")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
@@ -49,12 +49,18 @@ func main() {
 	if err != nil {
 		log.Fatalf("listen bus: %v", err)
 	}
-	bus := rpc.NewServer(st)
-	go bus.Serve(busLn)
-	defer bus.Stop()
-
 	clients := rpc.NewClients(*timeout)
 	defer clients.Close()
+	members := membership.New(cfg.Self, cfg.Peers,
+		rpc.Transport{Clients: clients, BusAddr: cluster.BusAddr},
+		membership.Config{Interval: *probe, SuspectTimeout: *suspectFor})
+	members.OnChange(func(alive []string) { log.Printf("membership changed, alive: %v", alive) })
+
+	bus := rpc.NewServer(st, members)
+	go bus.Serve(busLn)
+	defer bus.Stop()
+	members.Start()
+	defer members.Stop()
 	srv := server.New(st, &server.Cluster{
 		Self:     cfg.Self,
 		Ring:     ring.New(cfg.Peers, cfg.VNodes),
@@ -62,13 +68,6 @@ func main() {
 		Bus:      clients,
 		BusAddr:  cluster.BusAddr,
 	})
-
-	members := membership.New(cfg.Self, cfg.Peers,
-		rpc.Transport{Clients: clients, BusAddr: cluster.BusAddr},
-		membership.Config{Interval: *probe, Timeout: *deadAfter})
-	members.OnChange(func(alive []string) { log.Printf("membership changed, alive: %v", alive) })
-	members.Start()
-	defer members.Stop()
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

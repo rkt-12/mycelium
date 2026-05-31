@@ -10,8 +10,11 @@ service NodeService {
   rpc Get(GetRequest) returns (GetResponse);
   // Apply stores an entry written by a coordinating node.
   rpc Apply(ApplyRequest) returns (ApplyResponse);
-  // Ping is the failure detector's liveness probe.
+  // Ping is the SWIM liveness probe. Both directions carry membership gossip.
   rpc Ping(PingRequest) returns (PingResponse);
+  // PingReq asks this node to probe target on the caller's behalf, so one
+  // broken link does not get a healthy node declared dead.
+  rpc PingReq(PingReqRequest) returns (PingReqResponse);
 }
 
 message Entry {
@@ -44,8 +47,34 @@ message ApplyResponse {
   bool had_live = 2;
 }
 
-message PingRequest {
-  string from = 1;
+enum MemberState {
+  MEMBER_STATE_UNSPECIFIED = 0;
+  MEMBER_STATE_ALIVE = 1;
+  MEMBER_STATE_SUSPECT = 2;
+  MEMBER_STATE_DEAD = 3;
 }
 
-message PingResponse {}
+message Member {
+  string addr = 1;
+  MemberState state = 2;
+  // Bumped by a node to refute suspicion; higher incarnations win.
+  uint64 incarnation = 3;
+}
+
+message PingRequest {
+  repeated Member gossip = 1;
+}
+
+message PingResponse {
+  repeated Member gossip = 1;
+}
+
+message PingReqRequest {
+  string target = 1;
+  repeated Member gossip = 2;
+}
+
+message PingReqResponse {
+  bool ack = 1;
+  repeated Member gossip = 2;
+}

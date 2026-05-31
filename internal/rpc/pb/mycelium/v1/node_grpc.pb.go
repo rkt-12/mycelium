@@ -19,9 +19,10 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	NodeService_Get_FullMethodName   = "/mycelium.v1.NodeService/Get"
-	NodeService_Apply_FullMethodName = "/mycelium.v1.NodeService/Apply"
-	NodeService_Ping_FullMethodName  = "/mycelium.v1.NodeService/Ping"
+	NodeService_Get_FullMethodName     = "/mycelium.v1.NodeService/Get"
+	NodeService_Apply_FullMethodName   = "/mycelium.v1.NodeService/Apply"
+	NodeService_Ping_FullMethodName    = "/mycelium.v1.NodeService/Ping"
+	NodeService_PingReq_FullMethodName = "/mycelium.v1.NodeService/PingReq"
 )
 
 // NodeServiceClient is the client API for NodeService service.
@@ -34,8 +35,11 @@ type NodeServiceClient interface {
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
 	// Apply stores an entry written by a coordinating node.
 	Apply(ctx context.Context, in *ApplyRequest, opts ...grpc.CallOption) (*ApplyResponse, error)
-	// Ping is the failure detector's liveness probe.
+	// Ping is the SWIM liveness probe. Both directions carry membership gossip.
 	Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
+	// PingReq asks this node to probe target on the caller's behalf, so one
+	// broken link does not get a healthy node declared dead.
+	PingReq(ctx context.Context, in *PingReqRequest, opts ...grpc.CallOption) (*PingReqResponse, error)
 }
 
 type nodeServiceClient struct {
@@ -76,6 +80,16 @@ func (c *nodeServiceClient) Ping(ctx context.Context, in *PingRequest, opts ...g
 	return out, nil
 }
 
+func (c *nodeServiceClient) PingReq(ctx context.Context, in *PingReqRequest, opts ...grpc.CallOption) (*PingReqResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PingReqResponse)
+	err := c.cc.Invoke(ctx, NodeService_PingReq_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // NodeServiceServer is the server API for NodeService service.
 // All implementations must embed UnimplementedNodeServiceServer
 // for forward compatibility.
@@ -86,8 +100,11 @@ type NodeServiceServer interface {
 	Get(context.Context, *GetRequest) (*GetResponse, error)
 	// Apply stores an entry written by a coordinating node.
 	Apply(context.Context, *ApplyRequest) (*ApplyResponse, error)
-	// Ping is the failure detector's liveness probe.
+	// Ping is the SWIM liveness probe. Both directions carry membership gossip.
 	Ping(context.Context, *PingRequest) (*PingResponse, error)
+	// PingReq asks this node to probe target on the caller's behalf, so one
+	// broken link does not get a healthy node declared dead.
+	PingReq(context.Context, *PingReqRequest) (*PingReqResponse, error)
 	mustEmbedUnimplementedNodeServiceServer()
 }
 
@@ -106,6 +123,9 @@ func (UnimplementedNodeServiceServer) Apply(context.Context, *ApplyRequest) (*Ap
 }
 func (UnimplementedNodeServiceServer) Ping(context.Context, *PingRequest) (*PingResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Ping not implemented")
+}
+func (UnimplementedNodeServiceServer) PingReq(context.Context, *PingReqRequest) (*PingReqResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PingReq not implemented")
 }
 func (UnimplementedNodeServiceServer) mustEmbedUnimplementedNodeServiceServer() {}
 func (UnimplementedNodeServiceServer) testEmbeddedByValue()                     {}
@@ -182,6 +202,24 @@ func _NodeService_Ping_Handler(srv interface{}, ctx context.Context, dec func(in
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeService_PingReq_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PingReqRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(NodeServiceServer).PingReq(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: NodeService_PingReq_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(NodeServiceServer).PingReq(ctx, req.(*PingReqRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // NodeService_ServiceDesc is the grpc.ServiceDesc for NodeService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -200,6 +238,10 @@ var NodeService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "Ping",
 			Handler:    _NodeService_Ping_Handler,
+		},
+		{
+			MethodName: "PingReq",
+			Handler:    _NodeService_PingReq_Handler,
 		},
 	},
 	Streams:  []grpc.StreamDesc{},

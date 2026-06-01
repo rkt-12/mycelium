@@ -54,20 +54,25 @@ func main() {
 	members := membership.New(cfg.Self, cfg.Peers,
 		rpc.Transport{Clients: clients, BusAddr: cluster.BusAddr},
 		membership.Config{Interval: *probe, SuspectTimeout: *suspectFor})
-	members.OnChange(func(alive []string) { log.Printf("membership changed, alive: %v", alive) })
+
+	srv := server.New(st, &server.Cluster{
+		Self:     cfg.Self,
+		Ring:     ring.New(cfg.Peers, cfg.VNodes),
+		VNodes:   cfg.VNodes,
+		Replicas: *replicas,
+		Bus:      clients,
+		BusAddr:  cluster.BusAddr,
+	})
+	members.OnChange(func(alive []string) {
+		log.Printf("membership changed, ring now: %v", alive)
+		srv.SetMembers(alive)
+	})
 
 	bus := rpc.NewServer(st, members)
 	go bus.Serve(busLn)
 	defer bus.Stop()
 	members.Start()
 	defer members.Stop()
-	srv := server.New(st, &server.Cluster{
-		Self:     cfg.Self,
-		Ring:     ring.New(cfg.Peers, cfg.VNodes),
-		Replicas: *replicas,
-		Bus:      clients,
-		BusAddr:  cluster.BusAddr,
-	})
 
 	sig := make(chan os.Signal, 1)
 	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)

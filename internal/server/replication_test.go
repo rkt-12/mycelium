@@ -46,7 +46,7 @@ func startCluster(t *testing.T, n, replicas int) ([]*testNode, *ring.Ring) {
 		st := store.New()
 		bus := rpc.NewClients(500 * time.Millisecond)
 		srv := New(st, &Cluster{
-			Self: addrs[i], Ring: rg, Replicas: replicas, Bus: bus,
+			Self: addrs[i], Ring: rg, VNodes: 64, Replicas: replicas, Bus: bus,
 			BusAddr: func(node string) string { return busOf[node] },
 		})
 		g := rpc.NewServer(st, nil)
@@ -216,6 +216,46 @@ func TestConcurrentWritersConverge(t *testing.T) {
 			first = e
 		} else if e.Version != first.Version || string(e.Val) != string(first.Val) {
 			t.Fatalf("replicas diverged: %s=%q@%d vs %q@%d", addr, e.Val, e.Version, first.Val, first.Version)
+		}
+	}
+}
+
+// After a membership change drops a dead node, its keys are served by the
+// survivors with no failed call to the dead node, and new writes still get
+// the full replica count on live nodes.
+func TestRingRebuildRoutesAroundDeadNode(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 2)
+	dead := nodes[2]
+	var keys []string
+	for i := 0; len(keys) < 20; i++ {
+		if k := fmt.Sprint("k", i); rg.Owner(k) == dead.addr {
+			keys = append(keys, k)
+		}
+	}
+	dead.stop()
+	alive := []string{nodes[0].addr, nodes[1].addr}
+	for _, n := range nodes[:2] {
+		n.srv.SetMembers(alive)
+	}
+	for _, k := range keys {
+		if got := nodes[0].do(t, "SET", k, "v2"); got != "+OK\r\n" {
+			t.Fatalf("SET %s = %q", k, got)
+		}
+		for _, n := range nodes[:2] {
+			if _, ok := n.st.Lookup(k); !ok {
+				t.Fatalf("%s not on live node %s: replica count not restored for new writes", k, n.addr)
+			}
+		}
+		if got := nodes[1].do(t, "GET", k); got != "$2\r\nv2\r\n" {
+			t.Fatalf("GET %s = %q", k, got)
+		}
+	}
+	// The dead node is no longer anyone's replica.
+	for i := 0; i < 500; i++ {
+		for _, r := range nodes[0].srv.replicas(fmt.Sprint("x", i)) {
+			if r == dead.addr {
+				t.Fatal("dead node still in the ring")
+			}
 		}
 	}
 }

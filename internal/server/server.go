@@ -22,7 +22,8 @@ import (
 // Cluster tells a node where each key's replicas live and how to reach them.
 type Cluster struct {
 	Self     string
-	Ring     *ring.Ring
+	Ring     *ring.Ring               // initial ring; SetMembers replaces it
+	VNodes   int                      // virtual nodes per member for rebuilt rings
 	Replicas int                      // copies of every key, including the owner's
 	Bus      *rpc.Clients             // node-to-node calls
 	BusAddr  func(node string) string // a node's gRPC address
@@ -31,6 +32,7 @@ type Cluster struct {
 type Server struct {
 	st      *store.Store
 	cl      *Cluster // nil: standalone, every key is local
+	ring    atomic.Pointer[ring.Ring]
 	lastVer atomic.Int64
 
 	mu    sync.Mutex
@@ -39,7 +41,17 @@ type Server struct {
 }
 
 func New(st *store.Store, cl *Cluster) *Server {
-	return &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{})}
+	s := &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{})}
+	if cl != nil {
+		s.ring.Store(cl.Ring)
+	}
+	return s
+}
+
+// SetMembers rebuilds the ring from the live members. Requests in flight
+// finish on the old ring; new ones route around dead nodes immediately.
+func (s *Server) SetMembers(alive []string) {
+	s.ring.Store(ring.New(alive, s.cl.VNodes))
 }
 
 // Serve accepts connections until the listener is closed.
@@ -232,7 +244,7 @@ func (s *Server) replicas(key string) []string {
 	if s.cl == nil {
 		return []string{""}
 	}
-	return s.cl.Ring.Replicas(key, s.cl.Replicas)
+	return s.ring.Load().Replicas(key, s.cl.Replicas)
 }
 
 func (s *Server) isSelf(node string) bool { return s.cl == nil || node == s.cl.Self }

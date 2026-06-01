@@ -6,6 +6,7 @@ package server
 import (
 	"bufio"
 	"errors"
+	"fmt"
 	"net"
 	"strconv"
 	"strings"
@@ -252,6 +253,7 @@ func (s *Server) isSelf(node string) bool { return s.cl == nil || node == s.cl.S
 // read returns key's live entry from the first reachable replica, owner
 // first. A down owner costs one failed call, not a failed request.
 func (s *Server) read(key string) (store.Entry, bool, error) {
+	var errs []string
 	for _, node := range s.replicas(key) {
 		var e store.Entry
 		var found bool
@@ -260,6 +262,7 @@ func (s *Server) read(key string) (store.Entry, bool, error) {
 		} else {
 			var err error
 			if e, found, err = s.cl.Bus.Get(s.cl.BusAddr(node), key); err != nil {
+				errs = append(errs, node+": "+err.Error())
 				continue
 			}
 		}
@@ -268,7 +271,7 @@ func (s *Server) read(key string) (store.Entry, bool, error) {
 		}
 		return store.Entry{}, false, nil
 	}
-	return store.Entry{}, false, errors.New("no replica of the key is reachable")
+	return store.Entry{}, false, fmt.Errorf("no replica of the key is reachable (%v)", errs)
 }
 
 // write sends e to every replica of key in parallel. It succeeds if at

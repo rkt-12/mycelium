@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -28,12 +30,24 @@ func buildNode(t *testing.T) string {
 	return bin
 }
 
+var (
+	portsMu   sync.Mutex
+	usedPorts = map[int]bool{}
+)
+
 // freeAddr picks a client port whose bus port (+10000) is also free.
-// OS-assigned ephemeral ports are too high to leave room for the bus.
+// OS-assigned ephemeral ports are too high to leave room for the bus. Every
+// port handed out (client and bus) is reserved for the whole test run, so one
+// node's client port can never be another node's bus port.
 func freeAddr(t *testing.T) string {
 	t.Helper()
+	portsMu.Lock()
+	defer portsMu.Unlock()
 	for i := 0; i < 100; i++ {
 		port := 20000 + rand.IntN(25000)
+		if usedPorts[port] || usedPorts[port+10000] {
+			continue
+		}
 		a, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 		if err != nil {
 			continue
@@ -44,6 +58,7 @@ func freeAddr(t *testing.T) string {
 			continue
 		}
 		b.Close()
+		usedPorts[port], usedPorts[port+10000] = true, true
 		return fmt.Sprintf("127.0.0.1:%d", port)
 	}
 	t.Fatal("no free port pair")
@@ -54,6 +69,9 @@ func freeAddr(t *testing.T) string {
 func startNode(t *testing.T, bin, addr string, extra ...string) *exec.Cmd {
 	t.Helper()
 	cmd := exec.Command(bin, append([]string{"-addr", addr, "-sweep", "20ms"}, extra...)...)
+	if os.Getenv("NODE_LOGS") != "" {
+		cmd.Stderr = os.Stderr
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}

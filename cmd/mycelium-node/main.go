@@ -41,13 +41,14 @@ func main() {
 	st.StartSweeper(*sweep)
 	defer st.Close()
 
-	ln, err := net.Listen("tcp", cfg.Self)
-	if err != nil {
-		log.Fatalf("listen %s: %v", cfg.Self, err)
-	}
+	// Bus first: once the client port accepts connections, the node is fully up.
 	busLn, err := net.Listen("tcp", cluster.BusAddr(cfg.Self))
 	if err != nil {
 		log.Fatalf("listen bus: %v", err)
+	}
+	ln, err := net.Listen("tcp", cfg.Self)
+	if err != nil {
+		log.Fatalf("listen %s: %v", cfg.Self, err)
 	}
 	clients := rpc.NewClients(*timeout)
 	defer clients.Close()

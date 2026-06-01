@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/rkt-12/mycelium/internal/membership"
@@ -108,7 +109,16 @@ func (c *Clients) client(addr string) (pb.NodeServiceClient, error) {
 	cc, ok := c.conns[addr]
 	if !ok {
 		var err error
-		cc, err = grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+		cc, err = grpc.NewClient(addr,
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			// gRPC's default reconnect backoff (1s growing to 2m) fails every
+			// call fast with a stale error while it waits, so a peer that was
+			// briefly down, or not yet up at boot, looks dead long after it is
+			// back. Keep retries tight.
+			grpc.WithConnectParams(grpc.ConnectParams{
+				Backoff:           backoff.Config{BaseDelay: 20 * time.Millisecond, Multiplier: 1.6, Jitter: 0.2, MaxDelay: 200 * time.Millisecond},
+				MinConnectTimeout: c.Timeout,
+			}))
 		if err != nil {
 			return nil, err
 		}

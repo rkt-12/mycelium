@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/rkt-12/mycelium/internal/cluster"
+	"github.com/rkt-12/mycelium/internal/membership"
 	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/rpc"
 )
@@ -17,6 +18,20 @@ type proc struct {
 	addr string
 	cmd  *exec.Cmd
 	cl   *client
+	bin  string
+	args []string
+}
+
+func (p *proc) kill() {
+	p.cmd.Process.Kill()
+	p.cmd.Wait()
+}
+
+// restart starts a fresh process (empty store) on the same address.
+func (p *proc) restart(t *testing.T) {
+	t.Helper()
+	p.cmd = startNode(t, p.bin, p.addr, p.args...)
+	p.cl = dial(t, p.addr)
 }
 
 // startReplicated runs n real node processes with the given replica count.
@@ -29,11 +44,33 @@ func startReplicated(t *testing.T, n, replicas int) ([]*proc, *ring.Ring) {
 	}
 	peers := strings.Join(addrs, ",")
 	procs := make([]*proc, n)
+	args := []string{"-peers", peers, "-replicas", strconv.Itoa(replicas), "-peer-timeout", "200ms",
+		"-probe-interval", "50ms", "-suspect-timeout", "300ms"}
 	for i, a := range addrs {
-		cmd := startNode(t, bin, a, "-peers", peers, "-replicas", strconv.Itoa(replicas), "-peer-timeout", "200ms")
-		procs[i] = &proc{a, cmd, dial(t, a)}
+		cmd := startNode(t, bin, a, args...)
+		procs[i] = &proc{a, cmd, dial(t, a), bin, args}
 	}
+	waitConverged(t, addrs)
 	return procs, ring.New(addrs, ring.DefaultVNodes)
+}
+
+// waitConverged blocks until every node sees every other node alive, as a
+// real cluster would before taking traffic. Nodes start one by one, so early
+// ones briefly suspect peers that are not up yet.
+func waitConverged(t *testing.T, addrs []string) {
+	t.Helper()
+	bus := rpc.NewClients(200 * time.Millisecond)
+	defer bus.Close()
+	waitUntil(t, 10*time.Second, "membership to converge", func() bool {
+		for _, a := range addrs {
+			for _, b := range addrs {
+				if s, ok := stateSeenBy(bus, a, b); a != b && (!ok || s != membership.Alive) {
+					return false
+				}
+			}
+		}
+		return true
+	})
 }
 
 // Every key is readable from every surviving node after one node is killed
@@ -47,8 +84,7 @@ func TestReadsSurviveKilledNode(t *testing.T) {
 		}
 	}
 	victim := procs[0]
-	victim.cmd.Process.Kill()
-	victim.cmd.Wait()
+	victim.kill()
 
 	ownedByVictim := 0
 	for i := 0; i < n; i++ {
@@ -71,8 +107,7 @@ func TestReadsSurviveKilledNode(t *testing.T) {
 // Writes and deletes keep working with a node down.
 func TestWritesSurviveKilledNode(t *testing.T) {
 	procs, _ := startReplicated(t, 3, 2)
-	procs[2].cmd.Process.Kill()
-	procs[2].cmd.Wait()
+	procs[2].kill()
 	for i := 0; i < 100; i++ {
 		k := fmt.Sprint("k", i)
 		if got := procs[i%2].cl.do(t, "SET", k, "v"); got != "+OK" {
@@ -117,8 +152,7 @@ func TestTTLConsistentAcrossReplicas(t *testing.T) {
 	victim := rg.Owner(keys[0])
 	for _, p := range procs {
 		if p.addr == victim {
-			p.cmd.Process.Kill()
-			p.cmd.Wait()
+			p.kill()
 		}
 	}
 	for _, p := range procs {

@@ -10,6 +10,9 @@ service NodeService {
   rpc Get(GetRequest) returns (GetResponse);
   // Apply stores an entry written by a coordinating node.
   rpc Apply(ApplyRequest) returns (ApplyResponse);
+  // Transfer streams entries to a node that became their replica after a
+  // ring change. Same semantics as Apply, batched.
+  rpc Transfer(stream TransferRequest) returns (TransferResponse);
   // Ping is the SWIM liveness probe. Both directions carry membership gossip.
   rpc Ping(PingRequest) returns (PingResponse);
   // PingReq asks this node to probe target on the caller's behalf, so one
@@ -77,4 +80,14 @@ message PingReqRequest {
 message PingReqResponse {
   bool ack = 1;
   repeated Member gossip = 2;
+}
+
+message TransferRequest {
+  string key = 1;
+  Entry entry = 2;
+}
+
+message TransferResponse {
+  // Entries stored; the rest were already held at an equal or newer version.
+  int64 applied = 1;
 }

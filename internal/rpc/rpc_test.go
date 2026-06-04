@@ -1,6 +1,7 @@
 package rpc
 
 import (
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -118,5 +119,27 @@ func TestMemberConversionRoundTrip(t *testing.T) {
 	out := membersFromPB(membersToPB(in))
 	if len(out) != 3 || out[0] != in[0] || out[1] != in[1] || out[2] != in[2] {
 		t.Fatalf("round trip = %+v", out)
+	}
+}
+
+func TestTransferStreamsWithLastWriteWins(t *testing.T) {
+	addr, st := serve(t)
+	c := NewClients(time.Second)
+	defer c.Close()
+	st.Apply("held", store.Entry{Val: []byte("newer"), Version: 100})
+
+	items := []Item{{Key: "held", Entry: store.Entry{Val: []byte("older"), Version: 1}}}
+	for i := 0; i < 2500; i++ {
+		items = append(items, Item{Key: fmt.Sprint("k", i), Entry: store.Entry{Val: []byte("v"), Version: 1}})
+	}
+	applied, err := c.Transfer(addr, items)
+	if err != nil || applied != 2500 {
+		t.Fatalf("Transfer = %d, %v; want 2500 applied", applied, err)
+	}
+	if e, _ := st.Lookup("held"); string(e.Val) != "newer" {
+		t.Fatal("transfer overwrote a newer local write")
+	}
+	if st.Len() != 2501 {
+		t.Fatalf("store has %d keys", st.Len())
 	}
 }

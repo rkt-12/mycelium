@@ -36,6 +36,9 @@ type Server struct {
 	ring    atomic.Pointer[ring.Ring]
 	lastVer atomic.Int64
 
+	rebalanceMu sync.Mutex     // one rebalance at a time
+	rebalanceWG sync.WaitGroup // rebalances in flight
+
 	mu    sync.Mutex
 	ln    net.Listener
 	conns map[net.Conn]struct{}
@@ -47,12 +50,6 @@ func New(st *store.Store, cl *Cluster) *Server {
 		s.ring.Store(cl.Ring)
 	}
 	return s
-}
-
-// SetMembers rebuilds the ring from the live members. Requests in flight
-// finish on the old ring; new ones route around dead nodes immediately.
-func (s *Server) SetMembers(alive []string) {
-	s.ring.Store(ring.New(alive, s.cl.VNodes))
 }
 
 // Serve accepts connections until the listener is closed.

@@ -4,6 +4,7 @@ package rpc
 
 import (
 	"context"
+	"io"
 	"sync"
 	"time"
 
@@ -47,6 +48,22 @@ func (s *Service) Get(_ context.Context, r *pb.GetRequest) (*pb.GetResponse, err
 func (s *Service) Apply(_ context.Context, r *pb.ApplyRequest) (*pb.ApplyResponse, error) {
 	applied, had := s.St.Apply(r.Key, FromPB(r.Entry))
 	return &pb.ApplyResponse{Applied: applied, HadLive: had}, nil
+}
+
+func (s *Service) Transfer(stream grpc.ClientStreamingServer[pb.TransferRequest, pb.TransferResponse]) error {
+	var applied int64
+	for {
+		r, err := stream.Recv()
+		if err == io.EOF {
+			return stream.SendAndClose(&pb.TransferResponse{Applied: applied})
+		}
+		if err != nil {
+			return err
+		}
+		if ok, _ := s.St.Apply(r.Key, FromPB(r.Entry)); ok {
+			applied++
+		}
+	}
 }
 
 func (s *Service) Ping(_ context.Context, r *pb.PingRequest) (*pb.PingResponse, error) {
@@ -156,6 +173,37 @@ func (c *Clients) Apply(addr, key string, e store.Entry) (hadLive bool, err erro
 		return false, err
 	}
 	return r.HadLive, nil
+}
+
+// Item is one key and its entry, as streamed by Transfer.
+type Item struct {
+	Key   string
+	Entry store.Entry
+}
+
+// Transfer streams items to the node whose bus listens on addr and returns
+// how many it stored. The deadline grows with the batch.
+func (c *Clients) Transfer(addr string, items []Item) (int64, error) {
+	cl, err := c.client(addr)
+	if err != nil {
+		return 0, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), c.Timeout*time.Duration(1+len(items)/1000))
+	defer cancel()
+	stream, err := cl.Transfer(ctx)
+	if err != nil {
+		return 0, err
+	}
+	for _, it := range items {
+		if err := stream.Send(&pb.TransferRequest{Key: it.Key, Entry: ToPB(it.Entry)}); err != nil {
+			return 0, err
+		}
+	}
+	r, err := stream.CloseAndRecv()
+	if err != nil {
+		return 0, err
+	}
+	return r.Applied, nil
 }
 
 // Ping probes the node whose bus listens on addr, exchanging gossip.

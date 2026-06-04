@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"fmt"
 	"net"
+	"slices"
 	"testing"
 	"time"
 
@@ -256,6 +257,95 @@ func TestRingRebuildRoutesAroundDeadNode(t *testing.T) {
 			if r == dead.addr {
 				t.Fatal("dead node still in the ring")
 			}
+		}
+	}
+}
+
+// holders returns the nodes whose store holds a live k.
+func holders(nodes []*testNode, k string) []string {
+	var out []string
+	for _, n := range nodes {
+		if _, ok := n.st.Lookup(k); ok {
+			out = append(out, n.addr)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func setMembers(nodes []*testNode, members []string) {
+	for _, n := range nodes {
+		n.srv.SetMembers(members)
+	}
+	for _, n := range nodes {
+		n.srv.WaitRebalanced()
+	}
+}
+
+// A node joining the ring receives exactly the keys it now replicates, and
+// nodes that stopped replicating a key hand it off.
+func TestJoinStreamsKeysToNewNode(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 2)
+	two := []string{nodes[0].addr, nodes[1].addr}
+	setMembers(nodes, two)
+	const n = 300
+	for i := 0; i < n; i++ {
+		nodes[i%2].do(t, "SET", fmt.Sprint("k", i), "v")
+	}
+	all := []string{nodes[0].addr, nodes[1].addr, nodes[2].addr}
+	setMembers(nodes, all)
+
+	full := ring.New(all, 64)
+	gained := 0
+	for i := 0; i < n; i++ {
+		k := fmt.Sprint("k", i)
+		want := full.Replicas(k, 2)
+		slices.Sort(want)
+		if got := holders(nodes, k); !slices.Equal(got, want) {
+			t.Fatalf("%s held by %v, want exactly its replicas %v", k, got, want)
+		}
+		if slices.Contains(want, nodes[2].addr) {
+			gained++
+		}
+	}
+	t.Logf("joining node received %d of %d keys", gained, n)
+	if gained == 0 {
+		t.Fatal("joining node received nothing")
+	}
+}
+
+// When a node dies, survivors push its keys to their new replicas so every
+// key is back to full replication.
+func TestDeathRestoresReplicaCount(t *testing.T) {
+	nodes, _ := startCluster(t, 4, 2)
+	const n = 300
+	for i := 0; i < n; i++ {
+		nodes[i%4].do(t, "SET", fmt.Sprint("k", i), "v")
+	}
+	nodes[3].stop()
+	live := []string{nodes[0].addr, nodes[1].addr, nodes[2].addr}
+	setMembers(nodes[:3], live)
+	survivors := ring.New(live, 64)
+	for i := 0; i < n; i++ {
+		k := fmt.Sprint("k", i)
+		want := survivors.Replicas(k, 2)
+		slices.Sort(want)
+		if got := holders(nodes[:3], k); !slices.Equal(got, want) {
+			t.Fatalf("%s held by %v, want %v", k, got, want)
+		}
+	}
+}
+
+// Tombstones are handed off too, so a delete is not undone by a rebalance.
+func TestRebalanceCarriesDeletes(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 2)
+	setMembers(nodes, []string{nodes[0].addr, nodes[1].addr})
+	nodes[0].do(t, "SET", "k", "v")
+	nodes[0].do(t, "DEL", "k")
+	setMembers(nodes, []string{nodes[0].addr, nodes[1].addr, nodes[2].addr})
+	for _, nd := range nodes {
+		if got := nd.do(t, "GET", "k"); got != "$-1\r\n" {
+			t.Fatalf("deleted key came back via %s: %q", nd.addr, got)
 		}
 	}
 }

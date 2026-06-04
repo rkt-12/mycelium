@@ -152,3 +152,39 @@ func TestConcurrentAccess(t *testing.T) {
 	go func() { defer wg.Done(); s.Sweep() }()
 	wg.Wait()
 }
+
+func TestRangeVisitsEverything(t *testing.T) {
+	s := New()
+	for i := 0; i < 500; i++ {
+		s.Apply(fmt.Sprint(i), val("v", 1))
+	}
+	s.Apply("gone", Entry{Deleted: true, Version: 2})
+	seen := map[string]bool{}
+	s.Range(func(k string, e Entry) bool {
+		seen[k] = true
+		s.Lookup(k) // re-entering the store must not deadlock
+		return true
+	})
+	if len(seen) != 501 || !seen["gone"] {
+		t.Fatalf("Range saw %d keys (tombstone included: %v)", len(seen), seen["gone"])
+	}
+	n := 0
+	s.Range(func(string, Entry) bool { n++; return n < 10 })
+	if n != 10 {
+		t.Fatalf("Range did not stop early: %d calls", n)
+	}
+}
+
+func TestDropOnlyMatchingVersion(t *testing.T) {
+	s := New()
+	s.Apply("k", val("v", 5))
+	if s.Drop("k", 4) {
+		t.Fatal("dropped a newer write")
+	}
+	if !s.Drop("k", 5) {
+		t.Fatal("did not drop matching version")
+	}
+	if _, ok := s.Raw("k"); ok {
+		t.Fatal("key still present")
+	}
+}

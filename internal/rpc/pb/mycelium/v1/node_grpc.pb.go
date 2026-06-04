@@ -19,10 +19,11 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	NodeService_Get_FullMethodName     = "/mycelium.v1.NodeService/Get"
-	NodeService_Apply_FullMethodName   = "/mycelium.v1.NodeService/Apply"
-	NodeService_Ping_FullMethodName    = "/mycelium.v1.NodeService/Ping"
-	NodeService_PingReq_FullMethodName = "/mycelium.v1.NodeService/PingReq"
+	NodeService_Get_FullMethodName      = "/mycelium.v1.NodeService/Get"
+	NodeService_Apply_FullMethodName    = "/mycelium.v1.NodeService/Apply"
+	NodeService_Transfer_FullMethodName = "/mycelium.v1.NodeService/Transfer"
+	NodeService_Ping_FullMethodName     = "/mycelium.v1.NodeService/Ping"
+	NodeService_PingReq_FullMethodName  = "/mycelium.v1.NodeService/PingReq"
 )
 
 // NodeServiceClient is the client API for NodeService service.
@@ -35,6 +36,9 @@ type NodeServiceClient interface {
 	Get(ctx context.Context, in *GetRequest, opts ...grpc.CallOption) (*GetResponse, error)
 	// Apply stores an entry written by a coordinating node.
 	Apply(ctx context.Context, in *ApplyRequest, opts ...grpc.CallOption) (*ApplyResponse, error)
+	// Transfer streams entries to a node that became their replica after a
+	// ring change. Same semantics as Apply, batched.
+	Transfer(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[TransferRequest, TransferResponse], error)
 	// Ping is the SWIM liveness probe. Both directions carry membership gossip.
 	Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error)
 	// PingReq asks this node to probe target on the caller's behalf, so one
@@ -70,6 +74,19 @@ func (c *nodeServiceClient) Apply(ctx context.Context, in *ApplyRequest, opts ..
 	return out, nil
 }
 
+func (c *nodeServiceClient) Transfer(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[TransferRequest, TransferResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &NodeService_ServiceDesc.Streams[0], NodeService_Transfer_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[TransferRequest, TransferResponse]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeService_TransferClient = grpc.ClientStreamingClient[TransferRequest, TransferResponse]
+
 func (c *nodeServiceClient) Ping(ctx context.Context, in *PingRequest, opts ...grpc.CallOption) (*PingResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(PingResponse)
@@ -100,6 +117,9 @@ type NodeServiceServer interface {
 	Get(context.Context, *GetRequest) (*GetResponse, error)
 	// Apply stores an entry written by a coordinating node.
 	Apply(context.Context, *ApplyRequest) (*ApplyResponse, error)
+	// Transfer streams entries to a node that became their replica after a
+	// ring change. Same semantics as Apply, batched.
+	Transfer(grpc.ClientStreamingServer[TransferRequest, TransferResponse]) error
 	// Ping is the SWIM liveness probe. Both directions carry membership gossip.
 	Ping(context.Context, *PingRequest) (*PingResponse, error)
 	// PingReq asks this node to probe target on the caller's behalf, so one
@@ -120,6 +140,9 @@ func (UnimplementedNodeServiceServer) Get(context.Context, *GetRequest) (*GetRes
 }
 func (UnimplementedNodeServiceServer) Apply(context.Context, *ApplyRequest) (*ApplyResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Apply not implemented")
+}
+func (UnimplementedNodeServiceServer) Transfer(grpc.ClientStreamingServer[TransferRequest, TransferResponse]) error {
+	return status.Error(codes.Unimplemented, "method Transfer not implemented")
 }
 func (UnimplementedNodeServiceServer) Ping(context.Context, *PingRequest) (*PingResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Ping not implemented")
@@ -184,6 +207,13 @@ func _NodeService_Apply_Handler(srv interface{}, ctx context.Context, dec func(i
 	return interceptor(ctx, in, info, handler)
 }
 
+func _NodeService_Transfer_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(NodeServiceServer).Transfer(&grpc.GenericServerStream[TransferRequest, TransferResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type NodeService_TransferServer = grpc.ClientStreamingServer[TransferRequest, TransferResponse]
+
 func _NodeService_Ping_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(PingRequest)
 	if err := dec(in); err != nil {
@@ -244,6 +274,12 @@ var NodeService_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _NodeService_PingReq_Handler,
 		},
 	},
-	Streams:  []grpc.StreamDesc{},
+	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "Transfer",
+			Handler:       _NodeService_Transfer_Handler,
+			ClientStreams: true,
+		},
+	},
 	Metadata: "mycelium/v1/node.proto",
 }

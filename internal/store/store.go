@@ -107,6 +107,43 @@ func (s *Store) Apply(k string, e Entry) (applied, hadLive bool) {
 	return true, hadLive
 }
 
+// Range calls fn for every stored entry, dead ones included, until fn
+// returns false. Each shard is copied under its lock and fn runs unlocked,
+// so fn may call back into the store.
+func (s *Store) Range(fn func(k string, e Entry) bool) {
+	type kv struct {
+		k string
+		e Entry
+	}
+	for i := range s.shards {
+		sh := &s.shards[i]
+		sh.mu.RLock()
+		batch := make([]kv, 0, len(sh.m))
+		for k, e := range sh.m {
+			batch = append(batch, kv{k, e})
+		}
+		sh.mu.RUnlock()
+		for _, p := range batch {
+			if !fn(p.k, p.e) {
+				return
+			}
+		}
+	}
+}
+
+// Drop removes k only if it still holds version, so a write that arrived
+// after the caller read the entry is never thrown away.
+func (s *Store) Drop(k string, version int64) bool {
+	sh := s.shardFor(k)
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if e, ok := sh.m[k]; ok && e.Version == version {
+		delete(sh.m, k)
+		return true
+	}
+	return false
+}
+
 // Sweep removes entries that have been dead for longer than Grace. Readers
 // never see dead entries; sweeping just frees their memory.
 func (s *Store) Sweep() int {

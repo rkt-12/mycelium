@@ -134,17 +134,26 @@ func TestTTLConsistentAcrossReplicas(t *testing.T) {
 		keys[i] = fmt.Sprint("session", i)
 		procs[i%3].cl.do(t, "SET", keys[i], "x", "PX", "400")
 	}
+	// Every copy of a key, wherever membership placed it, carries the same
+	// absolute deadline.
 	for _, k := range keys {
 		var deadlines []int64
-		for _, node := range rg.Replicas(k, 2) {
-			e, found, err := bus.Get(cluster.BusAddr(node), k)
-			if err != nil || !found {
-				t.Fatalf("%s missing on replica %s: %v", k, node, err)
+		for _, p := range procs {
+			e, found, err := bus.Get(cluster.BusAddr(p.addr), k)
+			if err != nil {
+				t.Fatalf("Get %s from %s: %v", k, p.addr, err)
 			}
-			deadlines = append(deadlines, e.ExpireAt)
+			if found {
+				deadlines = append(deadlines, e.ExpireAt)
+			}
 		}
-		if deadlines[0] != deadlines[1] {
-			t.Fatalf("%s replicas disagree on deadline: %v", k, deadlines)
+		if len(deadlines) < 2 {
+			t.Fatalf("%s has %d copies, want at least 2", k, len(deadlines))
+		}
+		for _, d := range deadlines[1:] {
+			if d != deadlines[0] {
+				t.Fatalf("%s copies disagree on deadline: %v", k, deadlines)
+			}
 		}
 	}
 	time.Sleep(600 * time.Millisecond)

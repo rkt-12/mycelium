@@ -43,8 +43,8 @@ func TestLastWriteWins(t *testing.T) {
 	if applied, _ := s.Apply("k", val("old", 5)); applied {
 		t.Fatal("older version overwrote newer")
 	}
-	if applied, _ := s.Apply("k", val("same", 10)); applied {
-		t.Fatal("equal version overwrote: replicas could diverge")
+	if applied, _ := s.Apply("k", val("new", 10)); applied {
+		t.Fatal("identical entry re-applied")
 	}
 	if e, _ := s.Lookup("k"); string(e.Val) != "new" {
 		t.Fatalf("value = %q, want new", e.Val)
@@ -61,6 +61,24 @@ func TestLastWriteWins(t *testing.T) {
 	eb, _ := b.Lookup("k")
 	if string(ea.Val) != "3" || string(eb.Val) != "3" {
 		t.Fatalf("replicas diverged: %q vs %q", ea.Val, eb.Val)
+	}
+}
+
+// Two coordinators can stamp the same version; replicas must still agree.
+func TestEqualVersionsTieBreakDeterministically(t *testing.T) {
+	a, b := New(), New()
+	x, y := val("aaa", 7), val("zzz", 7)
+	a.Apply("k", x)
+	a.Apply("k", y)
+	b.Apply("k", y)
+	b.Apply("k", x)
+	ea, _ := a.Lookup("k")
+	eb, _ := b.Lookup("k")
+	if string(ea.Val) != string(eb.Val) {
+		t.Fatalf("replicas diverged on a version tie: %q vs %q", ea.Val, eb.Val)
+	}
+	if !Newer(Entry{Deleted: true, Version: 7}, y) {
+		t.Fatal("a delete should win a version tie")
 	}
 }
 

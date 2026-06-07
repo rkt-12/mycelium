@@ -15,12 +15,26 @@ import (
 // new one immediately.
 func (s *Server) SetMembers(alive []string) {
 	next := ring.New(alive, s.cl.VNodes)
-	prev := s.ring.Swap(next)
+	prev := s.setRing(next)
 	s.rebalanceWG.Add(1)
 	go func() {
 		defer s.rebalanceWG.Done()
 		s.rebalance(prev, next)
+		s.extendHandoff() // other nodes may still be streaming to us
 	}()
+}
+
+// setRing installs next and opens a handoff window in which reads also
+// consult the previous ring. It does not move any data.
+func (s *Server) setRing(next *ring.Ring) (prev *ring.Ring) {
+	prev = s.ring.Swap(next)
+	s.prevRing.Store(prev)
+	s.extendHandoff()
+	return prev
+}
+
+func (s *Server) extendHandoff() {
+	s.handoffUntil.Store(s.st.Now() + s.cl.HandoffWindow.Milliseconds())
 }
 
 // rebalance hands this node's entries to nodes that became their replicas

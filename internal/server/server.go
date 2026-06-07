@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,6 +29,10 @@ type Cluster struct {
 	Replicas int                      // copies of every key, including the owner's
 	Bus      *rpc.Clients             // node-to-node calls
 	BusAddr  func(node string) string // a node's gRPC address
+	// HandoffWindow is how long after a ring change reads that miss also ask
+	// the key's replicas under the previous ring, which may still hold data
+	// the new replicas have not received yet.
+	HandoffWindow time.Duration
 }
 
 type Server struct {
@@ -35,6 +40,9 @@ type Server struct {
 	cl      *Cluster // nil: standalone, every key is local
 	ring    atomic.Pointer[ring.Ring]
 	lastVer atomic.Int64
+
+	prevRing     atomic.Pointer[ring.Ring] // ring before the last change
+	handoffUntil atomic.Int64              // unix ms; reads consult prevRing until then
 
 	rebalanceMu sync.Mutex     // one rebalance at a time
 	rebalanceWG sync.WaitGroup // rebalances in flight
@@ -247,28 +255,92 @@ func (s *Server) replicas(key string) []string {
 
 func (s *Server) isSelf(node string) bool { return s.cl == nil || node == s.cl.Self }
 
-// read returns key's live entry from the first reachable replica, owner
-// first. A down owner costs one failed call, not a failed request.
+// answer is one replica's reply to a read.
+type answer struct {
+	node  string
+	e     store.Entry
+	found bool
+	err   error
+}
+
+func (s *Server) fetch(node, key string) answer {
+	if s.isSelf(node) {
+		e, found := s.st.Raw(key)
+		return answer{node: node, e: e, found: found}
+	}
+	e, found, err := s.cl.Bus.Get(s.cl.BusAddr(node), key)
+	return answer{node, e, found, err}
+}
+
+// read returns key's live entry.
+//
+// Fast path: the owner has it. Otherwise every other replica is asked in
+// parallel, plus, during a handoff after a ring change, the replicas under
+// the previous ring, so a key not yet streamed to its new owner is still
+// served. The highest version wins, and current replicas that answered with
+// less are repaired in the background.
 func (s *Server) read(key string) (store.Entry, bool, error) {
-	var errs []string
-	for _, node := range s.replicas(key) {
-		var e store.Entry
-		var found bool
-		if s.isSelf(node) {
-			e, found = s.st.Raw(key)
-		} else {
-			var err error
-			if e, found, err = s.cl.Bus.Get(s.cl.BusAddr(node), key); err != nil {
-				errs = append(errs, node+": "+err.Error())
-				continue
+	reps := s.replicas(key)
+	first := s.fetch(reps[0], key)
+	if first.err == nil && first.found && first.e.Live(s.st.Now()) {
+		return first.e, true, nil
+	}
+
+	ask := slices.Clone(reps[1:])
+	if prev := s.prevRing.Load(); prev != nil && s.cl != nil && s.st.Now() < s.handoffUntil.Load() {
+		for _, n := range prev.Replicas(key, s.cl.Replicas) {
+			if !slices.Contains(reps, n) && !slices.Contains(ask, n) {
+				ask = append(ask, n)
 			}
 		}
-		if found && e.Live(s.st.Now()) {
-			return e, true, nil
+	}
+	answers := make(chan answer, len(ask))
+	for _, n := range ask {
+		go func() { answers <- s.fetch(n, key) }()
+	}
+	all := []answer{first}
+	for range ask {
+		all = append(all, <-answers)
+	}
+
+	var best *answer
+	var errs []string
+	for i := range all {
+		a := &all[i]
+		if a.err != nil {
+			errs = append(errs, a.node+": "+a.err.Error())
+		} else if a.found && (best == nil || store.Newer(a.e, best.e)) {
+			best = a
 		}
+	}
+	if len(errs) == len(all) {
+		return store.Entry{}, false, fmt.Errorf("no replica of the key is reachable (%v)", errs)
+	}
+	if best == nil {
 		return store.Entry{}, false, nil
 	}
-	return store.Entry{}, false, fmt.Errorf("no replica of the key is reachable (%v)", errs)
+	s.repair(key, best.e, reps, all)
+	if !best.e.Live(s.st.Now()) {
+		return store.Entry{}, false, nil
+	}
+	return best.e, true, nil
+}
+
+// repair writes e to current replicas that answered with nothing or an
+// older version. Unreachable replicas are left to hinted handoff.
+func (s *Server) repair(key string, e store.Entry, reps []string, answers []answer) {
+	for _, a := range answers {
+		if a.err != nil || !slices.Contains(reps, a.node) || (a.found && !store.Newer(e, a.e)) {
+			continue
+		}
+		go func() {
+			if s.isSelf(a.node) {
+				s.st.Apply(key, e)
+			} else {
+				s.cl.Bus.Apply(s.cl.BusAddr(a.node), key, e)
+			}
+		}()
+	}
 }
 
 // write sends e to every replica of key in parallel. It succeeds if at

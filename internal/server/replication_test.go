@@ -47,7 +47,7 @@ func startCluster(t *testing.T, n, replicas int) ([]*testNode, *ring.Ring) {
 		st := store.New()
 		bus := rpc.NewClients(500 * time.Millisecond)
 		srv := New(st, &Cluster{
-			Self: addrs[i], Ring: rg, VNodes: 64, Replicas: replicas, Bus: bus,
+			Self: addrs[i], Ring: rg, VNodes: 64, Replicas: replicas, Bus: bus, HandoffWindow: 5 * time.Second,
 			BusAddr: func(node string) string { return busOf[node] },
 		})
 		g := rpc.NewServer(st, nil)
@@ -347,5 +347,84 @@ func TestRebalanceCarriesDeletes(t *testing.T) {
 		if got := nd.do(t, "GET", "k"); got != "$-1\r\n" {
 			t.Fatalf("deleted key came back via %s: %q", nd.addr, got)
 		}
+	}
+}
+
+// Mid-handoff (ring changed, no data streamed yet), every key is still
+// readable through every node, and read repair fills in the new replicas.
+func TestReadsServedFromOldOwnersDuringHandoff(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 2)
+	setMembers(nodes, []string{nodes[0].addr, nodes[1].addr})
+	const n = 200
+	for i := 0; i < n; i++ {
+		nodes[0].do(t, "SET", fmt.Sprint("k", i), fmt.Sprint("v", i))
+	}
+	all := []string{nodes[0].addr, nodes[1].addr, nodes[2].addr}
+	full := ring.New(all, 64)
+	for _, nd := range nodes {
+		nd.srv.setRing(full) // swap rings without rebalancing
+	}
+	if nodes[2].st.Len() != 0 {
+		t.Fatal("new node should start empty")
+	}
+	for i := 0; i < n; i++ {
+		k, v := fmt.Sprint("k", i), fmt.Sprint("v", i)
+		want := fmt.Sprintf("$%d\r\n%s\r\n", len(v), v)
+		for _, nd := range nodes {
+			if got := nd.do(t, "GET", k); got != want {
+				t.Fatalf("GET %s via %s mid-handoff = %q", k, nd.addr, got)
+			}
+		}
+	}
+	// Keys the new node owns miss on the fast path, so the read repairs
+	// them onto it in the background. (Keys it is second replica for are
+	// served by the owner and arrive through rebalancing instead.)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		missing := 0
+		for i := 0; i < n; i++ {
+			k := fmt.Sprint("k", i)
+			if full.Owner(k) == nodes[2].addr {
+				if _, ok := nodes[2].st.Lookup(k); !ok {
+					missing++
+				}
+			}
+		}
+		if missing == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read repair left %d owned keys missing on the new node", missing)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// Without the handoff window, the same situation loses reads: this is what
+// the window protects against.
+func TestWithoutHandoffWindowReadsMiss(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 2)
+	setMembers(nodes, []string{nodes[0].addr, nodes[1].addr})
+	all := []string{nodes[0].addr, nodes[1].addr, nodes[2].addr}
+	full := ring.New(all, 64)
+	var k string
+	for i := 0; ; i++ {
+		// a key whose new replicas are the new node plus a node that never had it
+		k = fmt.Sprint("k", i)
+		was, now := ring.New(all[:2], 64).Replicas(k, 2), full.Replicas(k, 2)
+		if now[0] == nodes[2].addr && !slices.Contains(was, now[1]) {
+			break
+		}
+		if i > 10000 {
+			t.Skip("no key with fully disjoint replica sets on this ring")
+		}
+	}
+	nodes[0].do(t, "SET", k, "v")
+	for _, nd := range nodes {
+		nd.srv.cl.HandoffWindow = 0
+		nd.srv.setRing(full)
+	}
+	if got := nodes[0].do(t, "GET", k); got != "$-1\r\n" {
+		t.Fatalf("expected a miss without the handoff window, got %q", got)
 	}
 }

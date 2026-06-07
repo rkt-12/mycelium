@@ -26,6 +26,7 @@ func main() {
 	timeout := flag.Duration("peer-timeout", 500*time.Millisecond, "timeout for calls to other nodes")
 	probe := flag.Duration("probe-interval", 200*time.Millisecond, "how often peers are probed for liveness")
 	suspectFor := flag.Duration("suspect-timeout", time.Second, "how long a suspected peer has to refute before it is declared dead")
+	handoff := flag.Duration("handoff-window", 10*time.Second, "after a ring change, how long reads also ask the previous replicas")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
@@ -63,6 +64,8 @@ func main() {
 		Replicas: *replicas,
 		Bus:      clients,
 		BusAddr:  cluster.BusAddr,
+
+		HandoffWindow: *handoff,
 	})
 	members.OnChange(func(alive []string) {
 		log.Printf("membership changed, ring now: %v", alive)

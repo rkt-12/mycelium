@@ -4,6 +4,7 @@
 package store
 
 import (
+	"bytes"
 	"hash/fnv"
 	"sync"
 	"time"
@@ -88,7 +89,23 @@ func (s *Store) Lookup(k string) (Entry, bool) {
 	return e, true
 }
 
-// Apply stores e unless k already holds an equal or newer version. It
+// Newer reports whether a supersedes b. Versions decide; equal versions
+// (two nodes' clocks can tie) fall back to comparing content, so every
+// replica picks the same winner whatever order the writes arrive in.
+func Newer(a, b Entry) bool {
+	if a.Version != b.Version {
+		return a.Version > b.Version
+	}
+	if a.Deleted != b.Deleted {
+		return a.Deleted
+	}
+	if a.ExpireAt != b.ExpireAt {
+		return a.ExpireAt > b.ExpireAt
+	}
+	return bytes.Compare(a.Val, b.Val) > 0
+}
+
+// Apply stores e unless k already holds an equal or newer entry. It
 // reports whether e was stored and whether k held a live value before.
 func (s *Store) Apply(k string, e Entry) (applied, hadLive bool) {
 	now := s.now()
@@ -100,7 +117,7 @@ func (s *Store) Apply(k string, e Entry) (applied, hadLive bool) {
 	defer sh.mu.Unlock()
 	cur, found := sh.m[k]
 	hadLive = found && cur.Live(now)
-	if found && cur.Version >= e.Version {
+	if found && !Newer(e, cur) {
 		return false, hadLive
 	}
 	sh.m[k] = e

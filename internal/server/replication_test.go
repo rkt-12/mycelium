@@ -5,8 +5,11 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync"
 	"testing"
 	"time"
+
+	"google.golang.org/grpc"
 
 	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/rpc"
@@ -20,6 +23,30 @@ type testNode struct {
 	stop func() // kills the node: client server and bus
 	c    net.Conn
 	r    *bufio.Reader
+
+	busAddr string
+	busMu   sync.Mutex
+	bus     *grpc.Server
+}
+
+// stopBus makes the node unreachable to its peers without any ring change,
+// like a short network blip.
+func (n *testNode) stopBus() {
+	n.busMu.Lock()
+	defer n.busMu.Unlock()
+	n.bus.Stop()
+}
+
+func (n *testNode) startBus(t *testing.T) {
+	t.Helper()
+	ln, err := net.Listen("tcp", n.busAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.busMu.Lock()
+	defer n.busMu.Unlock()
+	n.bus = rpc.NewServer(n.st, nil)
+	go n.bus.Serve(ln)
 }
 
 // startCluster runs n in-process nodes sharing one ring, each with its own
@@ -48,7 +75,8 @@ func startCluster(t *testing.T, n, replicas int) ([]*testNode, *ring.Ring) {
 		bus := rpc.NewClients(500 * time.Millisecond)
 		srv := New(st, &Cluster{
 			Self: addrs[i], Ring: rg, VNodes: 64, Replicas: replicas, Bus: bus, HandoffWindow: 5 * time.Second,
-			BusAddr: func(node string) string { return busOf[node] },
+			HintInterval: 20 * time.Millisecond,
+			BusAddr:      func(node string) string { return busOf[node] },
 		})
 		g := rpc.NewServer(st, nil)
 		go srv.Serve(lns[i])
@@ -57,9 +85,10 @@ func startCluster(t *testing.T, n, replicas int) ([]*testNode, *ring.Ring) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		stop := func() { srv.Close(); g.Stop() }
-		t.Cleanup(func() { c.Close(); stop(); bus.Close() })
-		nodes[i] = &testNode{addrs[i], st, srv, stop, c, bufio.NewReader(c)}
+		nd := &testNode{addr: addrs[i], st: st, srv: srv, c: c, r: bufio.NewReader(c), busAddr: busOf[addrs[i]], bus: g}
+		nd.stop = func() { srv.Close(); nd.stopBus() }
+		t.Cleanup(func() { c.Close(); nd.stop(); bus.Close() })
+		nodes[i] = nd
 	}
 	return nodes, rg
 }
@@ -426,5 +455,78 @@ func TestWithoutHandoffWindowReadsMiss(t *testing.T) {
 	}
 	if got := nodes[0].do(t, "GET", k); got != "$-1\r\n" {
 		t.Fatalf("expected a miss without the handoff window, got %q", got)
+	}
+}
+
+// A replica that misses writes during a blip too short to change the ring
+// receives them from hints once it is reachable again.
+func TestHintedHandoffDeliversMissedWrites(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 2)
+	blip := nodes[2]
+	var keys []string
+	for i := 0; len(keys) < 30; i++ {
+		if k := fmt.Sprint("k", i); slices.Contains(rg.Replicas(k, 2), blip.addr) {
+			keys = append(keys, k)
+		}
+	}
+	blip.stopBus()
+	for _, k := range keys {
+		if got := nodes[0].do(t, "SET", k, "missed"); got != "+OK\r\n" {
+			t.Fatalf("SET %s during blip = %q", k, got)
+		}
+	}
+	if blip.st.Len() != 0 {
+		t.Fatal("unreachable node received writes")
+	}
+	pending := 0
+	for _, n := range nodes {
+		pending += n.srv.hints.count()
+	}
+	if pending < len(keys) {
+		t.Fatalf("%d hints pending, want at least %d", pending, len(keys))
+	}
+
+	blip.startBus(t)
+	waitFor(t, "hints delivered", func() bool {
+		for _, k := range keys {
+			if e, ok := blip.st.Lookup(k); !ok || string(e.Val) != "missed" {
+				return false
+			}
+		}
+		return true
+	})
+	waitFor(t, "hints cleared", func() bool {
+		for _, n := range nodes {
+			if n.srv.hints.count() != 0 {
+				return false
+			}
+		}
+		return true
+	})
+}
+
+func TestHintsCappedAndKeepNewest(t *testing.T) {
+	h := hints{limit: 2}
+	h.add("n", "a", store.Entry{Val: []byte("1"), Version: 1})
+	h.add("n", "a", store.Entry{Val: []byte("2"), Version: 2})
+	h.add("n", "a", store.Entry{Val: []byte("old"), Version: 1})
+	h.add("n", "b", store.Entry{Version: 1})
+	h.add("n", "c", store.Entry{Version: 1}) // over the cap
+	if h.count() != 2 || h.dropped != 1 {
+		t.Fatalf("count=%d dropped=%d, want 2 and 1", h.count(), h.dropped)
+	}
+	if string(h.pending["n"]["a"].Val) != "2" {
+		t.Fatal("hint did not keep the newest write")
+	}
+}
+
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

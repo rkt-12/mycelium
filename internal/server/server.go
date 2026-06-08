@@ -5,6 +5,7 @@ package server
 
 import (
 	"bufio"
+	"cmp"
 	"errors"
 	"fmt"
 	"net"
@@ -33,6 +34,10 @@ type Cluster struct {
 	// the key's replicas under the previous ring, which may still hold data
 	// the new replicas have not received yet.
 	HandoffWindow time.Duration
+	// HintInterval is how often missed writes are replayed (0: 500ms);
+	// HintLimit caps hints per node (0: DefaultHintLimit).
+	HintInterval time.Duration
+	HintLimit    int
 }
 
 type Server struct {
@@ -44,6 +49,10 @@ type Server struct {
 	prevRing     atomic.Pointer[ring.Ring] // ring before the last change
 	handoffUntil atomic.Int64              // unix ms; reads consult prevRing until then
 
+	hints     hints
+	done      chan struct{}
+	closeOnce sync.Once
+
 	rebalanceMu sync.Mutex     // one rebalance at a time
 	rebalanceWG sync.WaitGroup // rebalances in flight
 
@@ -53,9 +62,11 @@ type Server struct {
 }
 
 func New(st *store.Store, cl *Cluster) *Server {
-	s := &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{})}
+	s := &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{}), done: make(chan struct{})}
 	if cl != nil {
 		s.ring.Store(cl.Ring)
+		s.hints.limit = cmp.Or(cl.HintLimit, DefaultHintLimit)
+		go s.runHints(cmp.Or(cl.HintInterval, 500*time.Millisecond))
 	}
 	return s
 }
@@ -80,8 +91,9 @@ func (s *Server) Serve(ln net.Listener) error {
 	}
 }
 
-// Close stops accepting and drops every open connection.
+// Close stops accepting, drops every open connection and stops hint replay.
 func (s *Server) Close() error {
+	s.closeOnce.Do(func() { close(s.done) })
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for c := range s.conns {
@@ -344,7 +356,8 @@ func (s *Server) repair(key string, e store.Entry, reps []string, answers []answ
 }
 
 // write sends e to every replica of key in parallel. It succeeds if at
-// least one replica stored it, so a single down node never fails a write.
+// least one replica stored it, so a single down node never fails a write;
+// the replicas that missed it get a hint.
 func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 	nodes := s.replicas(key)
 	type result struct {
@@ -360,6 +373,9 @@ func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 				return
 			}
 			had, err := s.cl.Bus.Apply(s.cl.BusAddr(node), key, e)
+			if err != nil {
+				s.hints.add(node, key, e) // replayed when the node answers again
+			}
 			results <- result{had, err}
 		}()
 	}

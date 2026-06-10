@@ -4,11 +4,15 @@ import (
 	"log"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/rpc"
 	"github.com/rkt-12/mycelium/internal/store"
 )
+
+// rebalanceAttempts bounds transfer retries (about 7s of backoff in total).
+const rebalanceAttempts = 8
 
 // SetMembers rebuilds the ring from the live members and rebalances in the
 // background. Requests in flight finish on the old ring; new ones use the
@@ -84,22 +88,42 @@ func (s *Server) rebalance(old, next *ring.Ring) {
 		return
 	}
 
-	var mu sync.Mutex
+	// Retry failed transfers: a node that just came back may not take
+	// connections for a moment. Without retries this node would keep keys it
+	// no longer replicates until the next ring change.
 	failed := map[string]bool{}
-	var wg sync.WaitGroup
-	for node, items := range batches {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, err := s.cl.Bus.Transfer(s.cl.BusAddr(node), items); err != nil {
-				log.Printf("rebalance: transfer of %d entries to %s failed: %v", len(items), node, err)
-				mu.Lock()
-				failed[node] = true
-				mu.Unlock()
-			}
-		}()
+	for node := range batches {
+		failed[node] = true
 	}
-	wg.Wait()
+	for attempt := 0; len(failed) > 0 && attempt < rebalanceAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(min(50*time.Millisecond<<attempt, 2*time.Second)):
+			case <-s.done:
+				return
+			}
+			if s.ring.Load() != next {
+				return // superseded: the next rebalance starts from what we still hold
+			}
+		}
+		var mu sync.Mutex
+		var wg sync.WaitGroup
+		for node := range failed {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := s.cl.Bus.Transfer(s.cl.BusAddr(node), batches[node])
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil {
+					delete(failed, node)
+				} else if attempt == rebalanceAttempts-1 {
+					log.Printf("rebalance: giving up on %d entries for %s: %v", len(batches[node]), node, err)
+				}
+			}()
+		}
+		wg.Wait()
+	}
 
 	dropped := 0
 	for k, l := range drop {

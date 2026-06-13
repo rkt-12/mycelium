@@ -68,6 +68,7 @@ func main() {
 
 		HandoffWindow: *handoff,
 		HintInterval:  *hintEvery,
+		Members:       members.Members,
 	})
 	members.OnChange(func(alive []string) {
 		log.Printf("membership changed, ring now: %v", alive)

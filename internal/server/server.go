@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/rkt-12/mycelium/internal/membership"
 	"github.com/rkt-12/mycelium/internal/resp"
 	"github.com/rkt-12/mycelium/internal/ring"
 	"github.com/rkt-12/mycelium/internal/rpc"
@@ -38,6 +39,9 @@ type Cluster struct {
 	// HintLimit caps hints per node (0: DefaultHintLimit).
 	HintInterval time.Duration
 	HintLimit    int
+	// Members reports the failure detector's view for CLUSTER NODES. Nil:
+	// every node on the current ring is reported alive.
+	Members func() []membership.Member
 }
 
 type Server struct {
@@ -199,6 +203,20 @@ func (s *Server) exec(w *bufio.Writer, a [][]byte) {
 	case "COMMAND":
 		// redis-cli sends COMMAND DOCS on connect; an empty reply keeps it happy.
 		w.WriteString("*0\r\n")
+	case "CLUSTER":
+		if len(a) != 2 || strings.ToUpper(string(a[1])) != "NODES" {
+			resp.WriteError(w, "only CLUSTER NODES is supported")
+			return
+		}
+		if s.cl == nil {
+			resp.WriteError(w, "this instance has cluster support disabled")
+			return
+		}
+		lines := s.clusterNodes()
+		w.WriteString("*" + strconv.Itoa(len(lines)) + "\r\n")
+		for _, l := range lines {
+			resp.WriteBulk(w, []byte(l))
+		}
 	default:
 		resp.WriteError(w, "unknown command '"+string(a[0])+"'")
 	}
@@ -399,4 +417,21 @@ func arity(w *bufio.Writer, a [][]byte, n int) bool {
 		return false
 	}
 	return true
+}
+
+// clusterNodes describes each known node as "addr state incarnation", the
+// topology smart clients route by.
+func (s *Server) clusterNodes() []string {
+	if s.cl.Members == nil {
+		var out []string
+		for _, n := range s.ring.Load().Nodes() {
+			out = append(out, n+" alive 0")
+		}
+		return out
+	}
+	var out []string
+	for _, m := range s.cl.Members() {
+		out = append(out, fmt.Sprintf("%s %s %d", m.Addr, m.State, m.Incarnation))
+	}
+	return out
 }

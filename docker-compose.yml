@@ -1,0 +1,41 @@
+# Five-node cluster, two replicas per key.
+#   docker compose up -d --build          start the cluster
+#   docker compose run --rm load          run the verified workload
+#   ./scripts/chaos.sh                     kill a random node mid-traffic
+# Each node is also reachable from the host with redis-cli -p 6381..6385.
+
+x-node: &node
+  build: .
+  image: mycelium
+  restart: "no"
+
+x-peers: &peers node1:6380,node2:6380,node3:6380,node4:6380,node5:6380
+
+services:
+  node1:
+    <<: *node
+    command: ["-addr", "node1:6380", "-peers", *peers, "-replicas", "2"]
+    ports: ["6381:6380"]
+  node2:
+    <<: *node
+    command: ["-addr", "node2:6380", "-peers", *peers, "-replicas", "2"]
+    ports: ["6382:6380"]
+  node3:
+    <<: *node
+    command: ["-addr", "node3:6380", "-peers", *peers, "-replicas", "2"]
+    ports: ["6383:6380"]
+  node4:
+    <<: *node
+    command: ["-addr", "node4:6380", "-peers", *peers, "-replicas", "2"]
+    ports: ["6384:6380"]
+  node5:
+    <<: *node
+    command: ["-addr", "node5:6380", "-peers", *peers, "-replicas", "2"]
+    ports: ["6385:6380"]
+
+  load:
+    image: mycelium
+    profiles: ["load"]
+    entrypoint: ["mycelium-load"]
+    command: ["-seeds", *peers, "-retries", "1", "-duration", "40s"]
+    depends_on: [node1, node2, node3, node4, node5]

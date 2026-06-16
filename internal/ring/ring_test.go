@@ -77,3 +77,31 @@ func TestWrapAround(t *testing.T) {
 		}
 	}
 }
+
+// Arcs tile the whole ring, and each node's share matches the keys it owns.
+func TestArcsCoverRing(t *testing.T) {
+	r := New(three, DefaultVNodes)
+	share := map[string]float64{}
+	total := 0.0
+	for _, a := range r.Arcs() {
+		size := a.End - a.Start
+		if size < 0 {
+			size += 1 // wrap-around arc
+		}
+		share[a.Node] += size
+		total += size
+	}
+	if total < 0.9999 || total > 1.0001 {
+		t.Fatalf("arcs cover %.6f of the ring, want 1", total)
+	}
+	owned := map[string]int{}
+	const n = 60000
+	for i := 0; i < n; i++ {
+		owned[r.Owner(fmt.Sprint("k", i))]++
+	}
+	for _, node := range three {
+		if got := float64(owned[node]) / n; got < share[node]-0.02 || got > share[node]+0.02 {
+			t.Errorf("%s owns %.3f of keys but %.3f of the arcs", node, got, share[node])
+		}
+	}
+}

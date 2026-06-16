@@ -86,6 +86,25 @@ func (r *Ring) search(key string) int {
 	return i
 }
 
+// Arc is a slice of the hash space, as fractions of the full ring in [0,1),
+// owned by Node: keys hashing into (Start, End] belong to it.
+type Arc struct {
+	Start, End float64
+	Node       string
+}
+
+// Arcs returns the ring's ownership arcs in clockwise order. The first arc
+// wraps around zero, so its Start is greater than its End.
+func (r *Ring) Arcs() []Arc {
+	const full = float64(1<<63) * 2
+	out := make([]Arc, len(r.points))
+	for i, p := range r.points {
+		prev := r.points[(i-1+len(r.points))%len(r.points)]
+		out[i] = Arc{Start: float64(prev.hash) / full, End: float64(p.hash) / full, Node: p.node}
+	}
+	return out
+}
+
 // Nodes returns the members in sorted order.
 func (r *Ring) Nodes() []string { return slices.Clone(r.nodes) }
 

@@ -1,5 +1,6 @@
 # Five-node cluster, two replicas per key.
-#   docker compose up -d --build          start the cluster
+#   docker compose up -d --build          start the cluster and dashboard
+#   open http://localhost:8080            live ring dashboard
 #   docker compose run --rm load          run the verified workload
 #   ./scripts/chaos.sh                     kill a random node mid-traffic
 # Each node is also reachable from the host with redis-cli -p 6381..6385.
@@ -32,6 +33,13 @@ services:
     <<: *node
     command: ["-addr", "node5:6380", "-peers", *peers, "-replicas", "2"]
     ports: ["6385:6380"]
+
+  dash:
+    image: mycelium
+    entrypoint: ["mycelium-dash"]
+    command: ["-seeds", *peers, "-listen", ":8080"]
+    ports: ["8080:8080"]
+    depends_on: [node1]
 
   load:
     image: mycelium

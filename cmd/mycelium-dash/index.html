@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mycelium · live ring</title>
+<style>
+  :root {
+    --bg: #0e1116; --panel: #161b22; --line: #262d36; --text: #e6edf3; --muted: #8b949e;
+    --alive: #3fb950; --suspect: #d29922; --dead: #f85149; --unknown: #6e7681;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text);
+         font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif; }
+  header { display: flex; align-items: baseline; gap: 12px; padding: 20px 28px 8px; }
+  h1 { font-size: 18px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  .sub { color: var(--muted); font-size: 13px; }
+  .stale { color: var(--dead); }
+  main { display: grid; grid-template-columns: minmax(320px, 440px) 1fr; gap: 24px; padding: 12px 28px 28px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; }
+  .panel h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); margin: 0 0 12px; font-weight: 600; }
+  svg { width: 100%; height: auto; display: block; }
+  .center-big { font-size: 30px; font-weight: 600; fill: var(--text); }
+  .center-small { font-size: 12px; fill: var(--muted); }
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--muted); font-weight: 500; font-size: 12px; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  td { padding: 8px; border-bottom: 1px solid var(--line); }
+  td.num, th.num { text-align: right; }
+  tr:last-child td { border-bottom: 0; }
+  .swatch { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 8px; vertical-align: -1px; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; }
+  .badge.alive { background: #3fb95022; color: var(--alive); }
+  .badge.suspect { background: #d2992222; color: var(--suspect); }
+  .badge.dead { background: #f8514922; color: var(--dead); }
+  .badge.unknown { background: #6e768122; color: var(--unknown); }
+  .unreach { color: var(--dead); font-size: 12px; margin-left: 6px; }
+  .right { display: grid; gap: 24px; align-content: start; }
+  ol.events { list-style: none; margin: 0; padding: 0; max-height: 280px; overflow: auto;
+              font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12.5px; }
+  ol.events li { padding: 4px 0; border-bottom: 1px dashed var(--line); }
+  ol.events time { color: var(--muted); margin-right: 10px; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Mycelium</h1>
+  <span class="sub" id="status">connecting…</span>
+</header>
+<main>
+  <section class="panel">
+    <h2>Hash ring</h2>
+    <svg id="ring" viewBox="0 0 400 400" role="img" aria-label="Consistent hash ring, colored by owning node">
+      <circle cx="200" cy="200" r="150" fill="none" stroke="#262d36" stroke-width="34"></circle>
+      <g id="arcs"></g>
+      <text id="c-nodes" class="center-big" x="200" y="196" text-anchor="middle">–</text>
+      <text id="c-keys" class="center-small" x="200" y="222" text-anchor="middle"></text>
+    </svg>
+  </section>
+  <div class="right">
+    <section class="panel">
+      <h2>Nodes</h2>
+      <table>
+        <thead><tr><th>Node</th><th>State</th><th class="num">Ring share</th><th class="num">Keys</th><th class="num">Ops/s</th><th class="num">Hints</th></tr></thead>
+        <tbody id="nodes"></tbody>
+      </table>
+    </section>
+    <section class="panel">
+      <h2>Membership events</h2>
+      <ol class="events" id="events"></ol>
+    </section>
+  </div>
+</main>
+<script>
+const PALETTE = ["#58a6ff", "#bc8cff", "#3fb9a0", "#ff9e64", "#f778ba", "#e3b341", "#79c0ff", "#a5d6ff"];
+const color = new Map();
+function colorOf(addr, all) {
+  if (!color.has(addr)) color.set(addr, PALETTE[[...all].sort().indexOf(addr) % PALETTE.length]);
+  return color.get(addr);
+}
+const R = 150, CX = 200, CY = 200;
+function pt(frac) {
+  const a = frac * 2 * Math.PI - Math.PI / 2;
+  return [CX + R * Math.cos(a), CY + R * Math.sin(a)];
+}
+function arcPath(s, e) {
+  const [x1, y1] = pt(s), [x2, y2] = pt(e);
+  return `M${x1.toFixed(2)} ${y1.toFixed(2)} A${R} ${R} 0 ${e - s > 0.5 ? 1 : 0} 1 ${x2.toFixed(2)} ${y2.toFixed(2)}`;
+}
+const fmt = n => n.toLocaleString(undefined, { maximumFractionDigits: 0 });
+const esc = s => String(s).replace(/[&<>"]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
+
+function render(s) {
+  const addrs = s.nodes.map(n => n.addr);
+  const share = {};
+  const paths = [];
+  for (const a of s.arcs) {
+    const segs = a.Start <= a.End ? [[a.Start, a.End]] : [[a.Start, 1], [0, a.End]];
+    for (const [st, en] of segs) {
+      share[a.Node] = (share[a.Node] || 0) + (en - st);
+      if (en - st > 1e-5) paths.push(`<path d="${arcPath(st, en)}" stroke="${colorOf(a.Node, addrs)}" stroke-width="34" fill="none"/>`);
+    }
+  }
+  document.getElementById("arcs").innerHTML = paths.join("");
+  const live = s.nodes.filter(n => n.state === "alive" || n.state === "suspect").length;
+  document.getElementById("c-nodes").textContent = `${live}/${s.nodes.length}`;
+  document.getElementById("c-keys").textContent =
+    `nodes on ring · ${fmt(s.nodes.reduce((t, n) => t + n.keys, 0))} entries`;
+
+  document.getElementById("nodes").innerHTML = s.nodes.map(n => `
+    <tr>
+      <td><span class="swatch" style="background:${colorOf(n.addr, addrs)}"></span>${esc(n.addr)}</td>
+      <td><span class="badge ${esc(n.state)}">${esc(n.state)}</span>${n.reachable ? "" : '<span class="unreach">unreachable</span>'}</td>
+      <td class="num">${share[n.addr] ? (share[n.addr] * 100).toFixed(1) + "%" : "–"}</td>
+      <td class="num">${n.reachable ? fmt(n.keys) : "–"}</td>
+      <td class="num">${n.reachable ? fmt(n.opsPerSec) : "–"}</td>
+      <td class="num">${n.reachable ? fmt(n.hints) : "–"}</td>
+    </tr>`).join("");
+
+  const ev = (s.events || []).slice().reverse();
+  document.getElementById("events").innerHTML = ev.length
+    ? ev.map(e => `<li><time>${new Date(e.at).toLocaleTimeString()}</time>${esc(e.text)}</li>`).join("")
+    : '<li class="empty">No changes yet. Kill a node to see one.</li>';
+}
+
+async function tick() {
+  const status = document.getElementById("status");
+  let s;
+  try {
+    s = await (await fetch("api/state")).json();
+  } catch (e) {
+    status.textContent = "dashboard unreachable";
+    status.className = "sub stale";
+    setTimeout(tick, 500);
+    return;
+  }
+  try {
+    if (s.nodes) render(s);
+    status.textContent = `updated ${new Date(s.updated).toLocaleTimeString()}`;
+    status.className = "sub";
+  } catch (e) {
+    console.error("render failed", e); // a bug, not a network problem
+  }
+  setTimeout(tick, 500);
+}
+tick();
+</script>
+</body>
+</html>

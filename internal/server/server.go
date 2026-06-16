@@ -54,6 +54,7 @@ type Server struct {
 	handoffUntil atomic.Int64              // unix ms; reads consult prevRing until then
 
 	hints     hints
+	ops       atomic.Int64 // client commands served, for INFO
 	done      chan struct{}
 	closeOnce sync.Once
 
@@ -137,8 +138,11 @@ func (s *Server) handle(c net.Conn) {
 }
 
 func (s *Server) exec(w *bufio.Writer, a [][]byte) {
+	s.ops.Add(1)
 	cmd := strings.ToUpper(string(a[0]))
 	switch cmd {
+	case "INFO":
+		resp.WriteBulk(w, fmt.Appendf(nil, "keys:%d\r\nops:%d\r\nhints:%d\r\n", s.st.Len(), s.ops.Load(), s.hints.count()))
 	case "PING":
 		if len(a) == 2 {
 			resp.WriteBulk(w, a[1])

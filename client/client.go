@@ -132,8 +132,15 @@ func (c *Client) Refresh() error {
 	return fmt.Errorf("client: no seed reachable: %w", lastErr)
 }
 
-// parseNodes reads a CLUSTER NODES reply and returns the non-dead nodes.
-func parseNodes(reply []byte) ([]string, error) {
+// NodeInfo is one line of CLUSTER NODES: a node as its peer sees it.
+type NodeInfo struct {
+	Addr        string
+	State       string // alive, suspect or dead
+	Incarnation uint64
+}
+
+// ParseClusterNodes decodes a raw CLUSTER NODES reply.
+func ParseClusterNodes(reply []byte) ([]NodeInfo, error) {
 	r := bufio.NewReader(strings.NewReader(string(reply)))
 	head, err := r.ReadString('\n')
 	if err != nil || !strings.HasPrefix(head, "*") {
@@ -143,15 +150,35 @@ func parseNodes(reply []byte) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	var alive []string
+	out := make([]NodeInfo, 0, n)
 	for i := 0; i < n; i++ {
 		line, err := readBulk(r)
 		if err != nil {
 			return nil, err
 		}
 		f := strings.Fields(line)
-		if len(f) >= 2 && f[1] != "dead" {
-			alive = append(alive, f[0])
+		if len(f) != 3 {
+			return nil, fmt.Errorf("bad CLUSTER NODES line %q", line)
+		}
+		inc, err := strconv.ParseUint(f[2], 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("bad incarnation in %q", line)
+		}
+		out = append(out, NodeInfo{f[0], f[1], inc})
+	}
+	return out, nil
+}
+
+// parseNodes returns the non-dead nodes of a CLUSTER NODES reply, sorted.
+func parseNodes(reply []byte) ([]string, error) {
+	infos, err := ParseClusterNodes(reply)
+	if err != nil {
+		return nil, err
+	}
+	var alive []string
+	for _, ni := range infos {
+		if ni.State != "dead" {
+			alive = append(alive, ni.Addr)
 		}
 	}
 	slices.Sort(alive)
@@ -202,6 +229,12 @@ func (c *Client) Del(key string) (bool, error) {
 		return false, err
 	}
 	return string(reply) == ":1\r\n", nil
+}
+
+// Do sends one command to a specific node, without routing or retries, and
+// returns the raw RESP reply. For admin tools such as the dashboard.
+func (c *Client) Do(node string, args ...string) ([]byte, error) {
+	return c.call(node, args...)
 }
 
 // do sends a single-key command to the key's owner, then to its next

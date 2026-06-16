@@ -8,7 +8,7 @@ DURATION=${DURATION:-40s}
 KILL_AFTER=${KILL_AFTER:-10}
 DOWN_FOR=${DOWN_FOR:-10}
 
-docker compose up -d --build node1 node2 node3 node4 node5
+docker compose up -d --build node1 node2 node3 node4 node5 dash
 sleep 3 # let gossip converge
 
 log=$(mktemp)

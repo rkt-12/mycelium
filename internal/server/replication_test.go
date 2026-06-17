@@ -530,3 +530,46 @@ func waitFor(t *testing.T, what string, cond func() bool) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+// A key left on a node that does not replicate it (a late write from a
+// node with a stale ring) is moved to its replicas by the cleanup pass.
+func TestCleanupMovesOrphans(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 2)
+	var k string
+	var orphanHost *testNode
+	for i := 0; orphanHost == nil; i++ {
+		k = fmt.Sprint("k", i)
+		for _, n := range nodes {
+			if !slices.Contains(rg.Replicas(k, 2), n.addr) {
+				orphanHost = n
+			}
+		}
+	}
+	orphanHost.st.Apply(k, store.Entry{Val: []byte("late"), Version: 7})
+	r := orphanHost.srv.ring.Load()
+	orphanHost.srv.rebalance(r, r) // what the periodic cleanup runs
+	if _, ok := orphanHost.st.Raw(k); ok {
+		t.Fatal("orphan not dropped")
+	}
+	for _, addr := range rg.Replicas(k, 2) {
+		if e, ok := byAddr(nodes, addr).st.Lookup(k); !ok || string(e.Val) != "late" {
+			t.Fatalf("replica %s missing the orphaned write", addr)
+		}
+	}
+}
+
+// During a handoff the owner's copy is not trusted alone: a newer copy on
+// another replica wins.
+func TestHandoffReadPrefersNewestCopy(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 2)
+	for _, n := range nodes {
+		n.srv.setRing(rg) // opens the handoff window without moving data
+	}
+	k := "k"
+	reps := rg.Replicas(k, 2)
+	byAddr(nodes, reps[0]).st.Apply(k, store.Entry{Val: []byte("old"), Version: 1})
+	byAddr(nodes, reps[1]).st.Apply(k, store.Entry{Val: []byte("new"), Version: 2})
+	if got := nodes[0].do(t, "GET", k); got != "$3\r\nnew\r\n" {
+		t.Fatalf("GET during handoff = %q, want the newest copy", got)
+	}
+}

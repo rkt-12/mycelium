@@ -45,7 +45,7 @@ func startReplicated(t *testing.T, n, replicas int) ([]*proc, *ring.Ring) {
 	peers := strings.Join(addrs, ",")
 	procs := make([]*proc, n)
 	args := []string{"-peers", peers, "-replicas", strconv.Itoa(replicas), "-peer-timeout", "200ms",
-		"-probe-interval", "50ms", "-suspect-timeout", "300ms"}
+		"-probe-interval", "50ms", "-suspect-timeout", "300ms", "-cleanup-interval", "500ms"}
 	for i, a := range addrs {
 		cmd := startNode(t, bin, a, args...)
 		procs[i] = &proc{a, cmd, dial(t, a), bin, args}

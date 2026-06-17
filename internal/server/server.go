@@ -39,6 +39,9 @@ type Cluster struct {
 	// HintLimit caps hints per node (0: DefaultHintLimit).
 	HintInterval time.Duration
 	HintLimit    int
+	// CleanupInterval is how often keys this node does not replicate are
+	// handed to their replicas and dropped (0: 5s).
+	CleanupInterval time.Duration
 	// Members reports the failure detector's view for CLUSTER NODES. Nil:
 	// every node on the current ring is reported alive.
 	Members func() []membership.Member
@@ -70,8 +73,14 @@ func New(st *store.Store, cl *Cluster) *Server {
 	s := &Server{st: st, cl: cl, conns: make(map[net.Conn]struct{}), done: make(chan struct{})}
 	if cl != nil {
 		s.ring.Store(cl.Ring)
+		// A node that (re)starts missed whatever happened while it was down,
+		// when its keys lived on the ring without it. Treat that ring as the
+		// previous one so reads consult those nodes until data has arrived.
+		without := slices.DeleteFunc(cl.Ring.Nodes(), func(n string) bool { return n == cl.Self })
+		s.prevRing.Store(ring.New(without, cl.VNodes))
+		s.extendHandoff()
 		s.hints.limit = cmp.Or(cl.HintLimit, DefaultHintLimit)
-		go s.runHints(cmp.Or(cl.HintInterval, 500*time.Millisecond))
+		go s.maintain(cmp.Or(cl.HintInterval, 500*time.Millisecond), cmp.Or(cl.CleanupInterval, 5*time.Second))
 	}
 	return s
 }
@@ -315,13 +324,17 @@ func (s *Server) fetch(node, key string) answer {
 // less are repaired in the background.
 func (s *Server) read(key string) (store.Entry, bool, error) {
 	reps := s.replicas(key)
+	prev := s.prevRing.Load()
+	inHandoff := prev != nil && s.cl != nil && s.st.Now() < s.handoffUntil.Load()
 	first := s.fetch(reps[0], key)
-	if first.err == nil && first.found && first.e.Live(s.st.Now()) {
+	// During a handoff, nodes briefly disagree on the ring and the owner may
+	// hold an older copy, so the owner alone is not trusted then.
+	if !inHandoff && first.err == nil && first.found && first.e.Live(s.st.Now()) {
 		return first.e, true, nil
 	}
 
 	ask := slices.Clone(reps[1:])
-	if prev := s.prevRing.Load(); prev != nil && s.cl != nil && s.st.Now() < s.handoffUntil.Load() {
+	if inHandoff {
 		for _, n := range prev.Replicas(key, s.cl.Replicas) {
 			if !slices.Contains(reps, n) && !slices.Contains(ask, n) {
 				ask = append(ask, n)

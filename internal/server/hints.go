@@ -101,13 +101,25 @@ func (s *Server) replayHints() {
 	}
 }
 
-func (s *Server) runHints(every time.Duration) {
-	t := time.NewTicker(every)
-	defer t.Stop()
+// maintain replays hints and periodically cleans up orphans: keys this node
+// holds but does not replicate. Orphans appear when a node with a stale ring
+// writes to an old replica after that replica's handoff, or when a handoff
+// drop loses a race with a newer write. Rebalancing a ring against itself
+// pushes such keys to their real replicas and drops them here.
+// shortcut: the cleanup scans every key each interval; with millions of
+// keys, track keys written outside their replica set instead.
+func (s *Server) maintain(hintEvery, cleanupEvery time.Duration) {
+	ht := time.NewTicker(hintEvery)
+	defer ht.Stop()
+	ct := time.NewTicker(cleanupEvery)
+	defer ct.Stop()
 	for {
 		select {
-		case <-t.C:
+		case <-ht.C:
 			s.replayHints()
+		case <-ct.C:
+			r := s.ring.Load()
+			s.rebalance(r, r)
 		case <-s.done:
 			return
 		}

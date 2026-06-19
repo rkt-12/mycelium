@@ -206,3 +206,131 @@ func TestDropOnlyMatchingVersion(t *testing.T) {
 		t.Fatal("key still present")
 	}
 }
+
+// fill writes n keys with 100-byte values and returns their names.
+func fill(s *Store, prefix string, n int) []string {
+	keys := make([]string, n)
+	for i := range keys {
+		keys[i] = fmt.Sprintf("%s%d", prefix, i)
+		s.Apply(keys[i], Entry{Val: make([]byte, 100), Version: 1})
+	}
+	return keys
+}
+
+func TestMemoryAccounting(t *testing.T) {
+	s := New()
+	s.Apply("k", Entry{Val: make([]byte, 100), Version: 1})
+	if got := s.UsedBytes(); got != 1+100+entryOverhead {
+		t.Fatalf("used = %d", got)
+	}
+	s.Apply("k", Entry{Val: make([]byte, 10), Version: 2})
+	if got := s.UsedBytes(); got != 1+10+entryOverhead {
+		t.Fatalf("used after shrink = %d", got)
+	}
+	s.Drop("k", 2)
+	if s.UsedBytes() != 0 {
+		t.Fatalf("used after drop = %d", s.UsedBytes())
+	}
+}
+
+func TestNoEvictionIgnoresCap(t *testing.T) {
+	s := New()
+	s.MaxBytes = 1000
+	fill(s, "k", 100)
+	if s.Len() != 100 || s.Evictions() != 0 {
+		t.Fatalf("len=%d evictions=%d with NoEviction", s.Len(), s.Evictions())
+	}
+}
+
+// Under a cap, LRU keeps memory bounded and keeps the keys being read.
+func TestLRUKeepsRecentlyUsed(t *testing.T) {
+	s := New()
+	s.Policy, s.MaxBytes = LRU, 200*(100+entryOverhead+5)
+	now := withClock(s, 1000)
+	hot := fill(s, "hot", 100)
+	for i := 0; i < 20; i++ { // cold keys stream in while hot ones stay in use
+		now.Add(10)
+		for _, k := range hot {
+			s.Lookup(k)
+		}
+		now.Add(10)
+		fill(s, fmt.Sprintf("cold%d-", i), 50)
+	}
+	if s.UsedBytes() > s.MaxBytes {
+		t.Fatalf("used %d over cap %d", s.UsedBytes(), s.MaxBytes)
+	}
+	kept := 0
+	for _, k := range hot {
+		if _, ok := s.Lookup(k); ok {
+			kept++
+		}
+	}
+	t.Logf("LRU kept %d/100 hot keys, %d evictions", kept, s.Evictions())
+	// Sampled LRU is approximate: it keeps most of the hot set (~75%),
+	// where random eviction over 900 evictions would keep almost none.
+	if kept < 60 {
+		t.Fatalf("LRU kept only %d of 100 hot keys", kept)
+	}
+}
+
+// LFU keeps keys read often even if a burst of one-off reads is more recent.
+func TestLFUKeepsFrequentlyUsed(t *testing.T) {
+	s := New()
+	s.Policy, s.MaxBytes = LFU, 200*(100+entryOverhead+5)
+	now := withClock(s, 1000)
+	popular := fill(s, "pop", 100)
+	for r := 0; r < 20; r++ {
+		for _, k := range popular {
+			s.Lookup(k)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		now.Add(10)
+		scan := fill(s, fmt.Sprintf("scan%d-", i), 50)
+		for _, k := range scan { // read once, more recently than popular keys
+			s.Lookup(k)
+		}
+	}
+	kept := 0
+	for _, k := range popular {
+		if _, ok := s.Lookup(k); ok {
+			kept++
+		}
+	}
+	t.Logf("LFU kept %d/100 popular keys through a scan, %d evictions", kept, s.Evictions())
+	if kept < 60 { // approximate, as for LRU
+		t.Fatalf("LFU kept only %d of 100 popular keys", kept)
+	}
+}
+
+func TestLFUDecaysWithIdleTime(t *testing.T) {
+	s := New()
+	now := withClock(s, 0)
+	s.Apply("k", val("v", 1))
+	for i := 0; i < 15; i++ {
+		s.Lookup("k")
+	}
+	sh := s.shardFor("k")
+	it := sh.m["k"]
+	if f := it.frequency(now.Load()); f != 16 {
+		t.Fatalf("freq = %d, want 16", f)
+	}
+	now.Add(2 * lfuDecay.Milliseconds())
+	if f := it.frequency(now.Load()); f != 4 {
+		t.Fatalf("freq after 2 idle periods = %d, want 4", f)
+	}
+}
+
+func TestEvictionPrefersDeadEntries(t *testing.T) {
+	s := New()
+	s.Policy = LRU
+	now := withClock(s, 1000)
+	s.Apply("live", Entry{Val: []byte("v"), Version: 1})
+	now.Add(10)
+	s.Apply("expired", Entry{Val: []byte("v"), ExpireAt: 1005, Version: 1}) // already dead, but newest
+	// With only two keys, 10 samples almost surely see both.
+	s.evictOne()
+	if _, ok := s.Raw("live"); !ok {
+		t.Fatal("evicted a live key before a dead one")
+	}
+}

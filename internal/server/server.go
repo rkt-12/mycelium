@@ -151,7 +151,8 @@ func (s *Server) exec(w *bufio.Writer, a [][]byte) {
 	cmd := strings.ToUpper(string(a[0]))
 	switch cmd {
 	case "INFO":
-		resp.WriteBulk(w, fmt.Appendf(nil, "keys:%d\r\nops:%d\r\nhints:%d\r\n", s.st.Len(), s.ops.Load(), s.hints.count()))
+		resp.WriteBulk(w, fmt.Appendf(nil, "keys:%d\r\nops:%d\r\nhints:%d\r\nused_bytes:%d\r\nevictions:%d\r\n",
+			s.st.Len(), s.ops.Load(), s.hints.count(), s.st.UsedBytes(), s.st.Evictions()))
 	case "PING":
 		if len(a) == 2 {
 			resp.WriteBulk(w, a[1])

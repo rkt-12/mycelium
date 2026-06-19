@@ -29,6 +29,8 @@ func main() {
 	handoff := flag.Duration("handoff-window", 10*time.Second, "after a ring change, how long reads also ask the previous replicas")
 	cleanup := flag.Duration("cleanup-interval", 5*time.Second, "how often keys this node no longer replicates are handed off")
 	hintEvery := flag.Duration("hint-interval", 500*time.Millisecond, "how often writes missed by unreachable replicas are replayed")
+	maxMB := flag.Int64("max-memory-mb", 0, "approximate memory cap for keys and values in MB; 0 = none")
+	eviction := flag.String("eviction", "lru", "what to evict over the cap: lru, lfu or none")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
@@ -41,6 +43,19 @@ func main() {
 	}
 
 	st := store.New()
+	st.MaxBytes = *maxMB << 20
+	switch *eviction {
+	case "lru":
+		st.Policy = store.LRU
+	case "lfu":
+		st.Policy = store.LFU
+	case "none":
+	default:
+		log.Fatalf("config: -eviction must be lru, lfu or none, got %q", *eviction)
+	}
+	if *maxMB < 0 {
+		log.Fatalf("config: -max-memory-mb must not be negative")
+	}
 	st.StartSweeper(*sweep)
 	defer st.Close()
 

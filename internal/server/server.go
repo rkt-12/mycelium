@@ -42,6 +42,10 @@ type Cluster struct {
 	// CleanupInterval is how often keys this node does not replicate are
 	// handed to their replicas and dropped (0: 5s).
 	CleanupInterval time.Duration
+	// Quorum switches from eventual consistency (any one replica serves) to
+	// quorum reads and writes: a majority of a key's N replicas must answer
+	// both, so W + R > N and every read overlaps the latest successful write.
+	Quorum bool
 	// Members reports the failure detector's view for CLUSTER NODES. Nil:
 	// every node on the current ring is reported alive.
 	Members func() []membership.Member
@@ -330,7 +334,7 @@ func (s *Server) read(key string) (store.Entry, bool, error) {
 	first := s.fetch(reps[0], key)
 	// During a handoff, nodes briefly disagree on the ring and the owner may
 	// hold an older copy, so the owner alone is not trusted then.
-	if !inHandoff && first.err == nil && first.found && first.e.Live(s.st.Now()) {
+	if !inHandoff && !s.quorumMode() && first.err == nil && first.found && first.e.Live(s.st.Now()) {
 		return first.e, true, nil
 	}
 
@@ -364,6 +368,17 @@ func (s *Server) read(key string) (store.Entry, bool, error) {
 	if len(errs) == len(all) {
 		return store.Entry{}, false, fmt.Errorf("no replica of the key is reachable (%v)", errs)
 	}
+	if s.quorumMode() {
+		answered := 0
+		for _, a := range all {
+			if a.err == nil && slices.Contains(reps, a.node) {
+				answered++
+			}
+		}
+		if need := quorum(len(reps)); answered < need {
+			return store.Entry{}, false, fmt.Errorf("read quorum not reached: %d of %d replicas answered, need %d", answered, len(reps), need)
+		}
+	}
 	if best == nil {
 		return store.Entry{}, false, nil
 	}
@@ -391,9 +406,10 @@ func (s *Server) repair(key string, e store.Entry, reps []string, answers []answ
 	}
 }
 
-// write sends e to every replica of key in parallel. It succeeds if at
-// least one replica stored it, so a single down node never fails a write;
-// the replicas that missed it get a hint.
+// write sends e to every replica of key in parallel. In eventual mode it
+// succeeds if at least one replica stored it, so a single down node never
+// fails a write; in quorum mode a majority must. Replicas that missed it
+// get a hint.
 func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 	nodes := s.replicas(key)
 	type result struct {
@@ -426,6 +442,10 @@ func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 	if ok == 0 {
 		return false, errors.New("no replica of the key is reachable")
 	}
+	if s.quorumMode() && ok < quorum(len(nodes)) {
+		// Not rolled back: replicas that stored it keep it (as in Dynamo).
+		return false, fmt.Errorf("write quorum not reached: %d of %d replicas acknowledged, need %d", ok, len(nodes), quorum(len(nodes)))
+	}
 	return hadLive, nil
 }
 
@@ -453,3 +473,8 @@ func (s *Server) clusterNodes() []string {
 	}
 	return out
 }
+
+func (s *Server) quorumMode() bool { return s.cl != nil && s.cl.Quorum }
+
+// quorum is the majority of n replicas.
+func quorum(n int) int { return n/2 + 1 }

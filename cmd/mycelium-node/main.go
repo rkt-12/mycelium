@@ -31,12 +31,16 @@ func main() {
 	hintEvery := flag.Duration("hint-interval", 500*time.Millisecond, "how often writes missed by unreachable replicas are replayed")
 	maxMB := flag.Int64("max-memory-mb", 0, "approximate memory cap for keys and values in MB; 0 = none")
 	eviction := flag.String("eviction", "lru", "what to evict over the cap: lru, lfu or none")
+	consistency := flag.String("consistency", "eventual", "eventual (any replica serves) or quorum (majority reads and writes)")
 	sweep := flag.Duration("sweep", time.Second, "how often to purge expired keys")
 	flag.Parse()
 
 	cfg, err := cluster.ParseConfig(*addr, *peers, *vnodes)
 	if err != nil {
 		log.Fatalf("config: %v", err)
+	}
+	if *consistency != "eventual" && *consistency != "quorum" {
+		log.Fatalf("config: -consistency must be eventual or quorum, got %q", *consistency)
 	}
 	if *replicas < 1 {
 		log.Fatalf("config: replicas must be at least 1, got %d", *replicas)
@@ -86,6 +90,7 @@ func main() {
 		HintInterval:    *hintEvery,
 		Members:         members.Members,
 		CleanupInterval: *cleanup,
+		Quorum:          *consistency == "quorum",
 	})
 	members.OnChange(func(alive []string) {
 		log.Printf("membership changed, ring now: %v", alive)

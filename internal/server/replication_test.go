@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -571,5 +572,75 @@ func TestHandoffReadPrefersNewestCopy(t *testing.T) {
 	byAddr(nodes, reps[1]).st.Apply(k, store.Entry{Val: []byte("new"), Version: 2})
 	if got := nodes[0].do(t, "GET", k); got != "$3\r\nnew\r\n" {
 		t.Fatalf("GET during handoff = %q, want the newest copy", got)
+	}
+}
+
+func setQuorum(nodes []*testNode, on bool) {
+	for _, n := range nodes {
+		n.srv.cl.Quorum = on
+	}
+}
+
+// With N=3 a majority is 2: one replica down is fine, two are not.
+func TestQuorumToleratesMinorityFailure(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 3)
+	setQuorum(nodes, true)
+	nodes[0].do(t, "SET", "k", "v1")
+
+	nodes[2].stop()
+	if got := nodes[0].do(t, "SET", "k", "v2"); got != "+OK\r\n" {
+		t.Fatalf("quorum SET with 1 of 3 down = %q", got)
+	}
+	if got := nodes[1].do(t, "GET", "k"); got != "$2\r\nv2\r\n" {
+		t.Fatalf("quorum GET with 1 of 3 down = %q", got)
+	}
+
+	nodes[1].stop()
+	if got := nodes[0].do(t, "SET", "k", "v3"); !strings.HasPrefix(got, "-ERR write quorum not reached: 1 of 3") {
+		t.Fatalf("quorum SET with 2 of 3 down = %q, want a quorum error", got)
+	}
+	if got := nodes[0].do(t, "GET", "k"); !strings.HasPrefix(got, "-ERR read quorum not reached") {
+		t.Fatalf("quorum GET with 2 of 3 down = %q, want a quorum error", got)
+	}
+
+	// Eventual mode makes the opposite trade: it stays available.
+	setQuorum(nodes[:1], false)
+	if got := nodes[0].do(t, "SET", "k", "v4"); got != "+OK\r\n" {
+		t.Fatalf("eventual SET with 2 of 3 down = %q", got)
+	}
+}
+
+// When the owner holds a stale copy, eventual mode's fast path returns it;
+// quorum mode reads a majority and returns the newest.
+func TestQuorumReadReturnsNewestDespiteStaleOwner(t *testing.T) {
+	nodes, rg := startCluster(t, 3, 3)
+	reps := rg.Replicas("k", 3)
+	byAddr(nodes, reps[0]).st.Apply("k", store.Entry{Val: []byte("old"), Version: 1})
+	byAddr(nodes, reps[1]).st.Apply("k", store.Entry{Val: []byte("new"), Version: 2})
+	byAddr(nodes, reps[2]).st.Apply("k", store.Entry{Val: []byte("new"), Version: 2})
+	// Outside any handoff window, as in steady state.
+	for _, n := range nodes {
+		n.srv.handoffUntil.Store(0)
+	}
+
+	if got := nodes[0].do(t, "GET", "k"); got != "$3\r\nold\r\n" {
+		t.Fatalf("eventual GET = %q, expected the owner's stale copy", got)
+	}
+	setQuorum(nodes, true)
+	if got := nodes[0].do(t, "GET", "k"); got != "$3\r\nnew\r\n" {
+		t.Fatalf("quorum GET = %q, want the newest copy", got)
+	}
+	// The quorum read repaired the stale owner.
+	waitFor(t, "owner repaired", func() bool {
+		e, _ := byAddr(nodes, reps[0]).st.Lookup("k")
+		return string(e.Val) == "new"
+	})
+}
+
+func TestQuorumSizes(t *testing.T) {
+	for n, want := range map[int]int{1: 1, 2: 2, 3: 2, 4: 3, 5: 3} {
+		if got := quorum(n); got != want {
+			t.Errorf("quorum(%d) = %d, want %d", n, got, want)
+		}
 	}
 }

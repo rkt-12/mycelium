@@ -375,8 +375,8 @@ func (s *Server) read(key string) (store.Entry, bool, error) {
 				answered++
 			}
 		}
-		if need := quorum(len(reps)); answered < need {
-			return store.Entry{}, false, fmt.Errorf("read quorum not reached: %d of %d replicas answered, need %d", answered, len(reps), need)
+		if need := s.quorumSize(); answered < need {
+			return store.Entry{}, false, fmt.Errorf("read quorum not reached: %d of %d replicas answered, need %d", answered, s.cl.Replicas, need)
 		}
 	}
 	if best == nil {
@@ -442,9 +442,9 @@ func (s *Server) write(key string, e store.Entry) (hadLive bool, err error) {
 	if ok == 0 {
 		return false, errors.New("no replica of the key is reachable")
 	}
-	if s.quorumMode() && ok < quorum(len(nodes)) {
+	if s.quorumMode() && ok < s.quorumSize() {
 		// Not rolled back: replicas that stored it keep it (as in Dynamo).
-		return false, fmt.Errorf("write quorum not reached: %d of %d replicas acknowledged, need %d", ok, len(nodes), quorum(len(nodes)))
+		return false, fmt.Errorf("write quorum not reached: %d of %d replicas acknowledged, need %d", ok, s.cl.Replicas, s.quorumSize())
 	}
 	return hadLive, nil
 }
@@ -478,3 +478,8 @@ func (s *Server) quorumMode() bool { return s.cl != nil && s.cl.Quorum }
 
 // quorum is the majority of n replicas.
 func quorum(n int) int { return n/2 + 1 }
+
+// quorumSize is a majority of the configured replica count, not of the
+// replicas currently on the ring: otherwise the quorum would shrink as nodes
+// die and a lone survivor would accept writes on its own.
+func (s *Server) quorumSize() int { return quorum(s.cl.Replicas) }

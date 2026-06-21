@@ -34,8 +34,9 @@ func (p *proc) restart(t *testing.T) {
 	p.cl = dial(t, p.addr)
 }
 
-// startReplicated runs n real node processes with the given replica count.
-func startReplicated(t *testing.T, n, replicas int) ([]*proc, *ring.Ring) {
+// startReplicated runs n real node processes with the given replica count
+// and any extra node flags.
+func startReplicated(t *testing.T, n, replicas int, extra ...string) ([]*proc, *ring.Ring) {
 	t.Helper()
 	bin := buildNode(t)
 	addrs := make([]string, n)
@@ -46,6 +47,7 @@ func startReplicated(t *testing.T, n, replicas int) ([]*proc, *ring.Ring) {
 	procs := make([]*proc, n)
 	args := []string{"-peers", peers, "-replicas", strconv.Itoa(replicas), "-peer-timeout", "200ms",
 		"-probe-interval", "50ms", "-suspect-timeout", "300ms", "-cleanup-interval", "500ms"}
+	args = append(args, extra...)
 	for i, a := range addrs {
 		cmd := startNode(t, bin, a, args...)
 		procs[i] = &proc{a, cmd, dial(t, a), bin, args}

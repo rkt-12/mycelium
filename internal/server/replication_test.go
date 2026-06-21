@@ -644,3 +644,16 @@ func TestQuorumSizes(t *testing.T) {
 		}
 	}
 }
+
+// The quorum does not shrink with the ring: a lone survivor of a 3-replica
+// cluster refuses writes even after the others leave its ring.
+func TestQuorumDoesNotShrinkWithRing(t *testing.T) {
+	nodes, _ := startCluster(t, 3, 3)
+	setQuorum(nodes, true)
+	nodes[1].stop()
+	nodes[2].stop()
+	nodes[0].srv.SetMembers([]string{nodes[0].addr})
+	if got := nodes[0].do(t, "SET", "k", "v"); !strings.HasPrefix(got, "-ERR write quorum not reached: 1 of 3") {
+		t.Fatalf("lone survivor SET = %q, want a quorum error", got)
+	}
+}

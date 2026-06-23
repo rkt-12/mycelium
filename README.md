@@ -11,6 +11,8 @@ join, all while clients keep getting answers.
 `alive → suspect → dead`, the ring was rebuilt without it, and the survivors
 re-replicated its keys back to 6,000 entries (3,000 keys × 2 copies).*
 
+**New here?** [docs/MYCELIUM.md](docs/MYCELIUM.md) explains the whole system end to end.
+
 ## Results
 
 All numbers come from the tests in this repo, run against real node processes on one machine.

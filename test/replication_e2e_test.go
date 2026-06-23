@@ -85,6 +85,20 @@ func TestReadsSurviveKilledNode(t *testing.T) {
 			t.Fatalf("SET k%d = %q", i, got)
 		}
 	}
+	// Eventual mode acknowledges a write once one replica has it; a replica
+	// that missed it during a blip catches up through hinted handoff. Wait
+	// for full replication: this test is about losing a replicated primary.
+	bus := rpc.NewClients(500 * time.Millisecond)
+	defer bus.Close()
+	all := addrsOf(procs)
+	waitUntil(t, 5*time.Second, "every key on 2 nodes", func() bool {
+		for i := 0; i < n; i++ {
+			if len(copiesOf(bus, all, fmt.Sprint("k", i))) < 2 {
+				return false
+			}
+		}
+		return true
+	})
 	victim := procs[0]
 	victim.kill()
 
@@ -131,34 +145,38 @@ func TestTTLConsistentAcrossReplicas(t *testing.T) {
 	bus := rpc.NewClients(time.Second)
 	defer bus.Close()
 
+	const ttl = 2 * time.Second
 	keys := make([]string, 30)
 	for i := range keys {
 		keys[i] = fmt.Sprint("session", i)
-		procs[i%3].cl.do(t, "SET", keys[i], "x", "PX", "400")
+		procs[i%3].cl.do(t, "SET", keys[i], "x", "PX", fmt.Sprint(ttl.Milliseconds()))
 	}
+	written := time.Now()
 	// Every copy of a key, wherever membership placed it, carries the same
-	// absolute deadline.
+	// absolute deadline. A copy that missed the write during a blip arrives
+	// by hinted handoff, so wait for two copies before comparing.
+	deadlinesOf := func(k string) []int64 {
+		var out []int64
+		for _, p := range procs {
+			if e, found, err := bus.Get(cluster.BusAddr(p.addr), k); err == nil && found {
+				out = append(out, e.ExpireAt)
+			}
+		}
+		return out
+	}
 	for _, k := range keys {
 		var deadlines []int64
-		for _, p := range procs {
-			e, found, err := bus.Get(cluster.BusAddr(p.addr), k)
-			if err != nil {
-				t.Fatalf("Get %s from %s: %v", k, p.addr, err)
-			}
-			if found {
-				deadlines = append(deadlines, e.ExpireAt)
-			}
-		}
-		if len(deadlines) < 2 {
-			t.Fatalf("%s has %d copies, want at least 2", k, len(deadlines))
-		}
+		waitUntil(t, ttl/2, k+" to have 2 copies", func() bool {
+			deadlines = deadlinesOf(k)
+			return len(deadlines) >= 2
+		})
 		for _, d := range deadlines[1:] {
 			if d != deadlines[0] {
 				t.Fatalf("%s copies disagree on deadline: %v", k, deadlines)
 			}
 		}
 	}
-	time.Sleep(600 * time.Millisecond)
+	time.Sleep(time.Until(written.Add(ttl + 200*time.Millisecond)))
 	// Kill the primary of the first key: the replica must not serve it either.
 	victim := rg.Owner(keys[0])
 	for _, p := range procs {

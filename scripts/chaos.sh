@@ -18,6 +18,11 @@ tail -f "$log" &
 tailer=$!
 trap 'kill $tailer 2>/dev/null || true' EXIT
 
+# Start the clock when measured traffic begins, not during the preload.
+until grep -q "^t=" "$log"; do
+  if ! kill -0 $load 2>/dev/null; then break; fi # load exited early
+  sleep 0.5
+done
 sleep "$KILL_AFTER"
 victim="node$((RANDOM % 5 + 1))"
 echo ">>> chaos: SIGKILL $victim"
@@ -29,8 +34,8 @@ docker compose start "$victim"
 status=0
 wait $load || status=$?
 sleep 1
+kill $tailer 2>/dev/null || true # it already printed the summary
 echo
-grep -E "^(SUMMARY|FAILED)" "$log" || true
 if [ $status -eq 0 ]; then
   echo ">>> PASS: zero failed requests while $victim was killed and rejoined"
 else

@@ -19,6 +19,7 @@ All numbers come from the tests in this repo, run against real node processes on
 |---|---|
 | **Live kill of a random node under verified load** (the acceptance test) | **0 failed requests, 0 stale reads** across ~140k–245k requests per run; retries absorbed the failure |
 | Long run: 90 s, 5 nodes, kill + rejoin mid-run | 3.9 M requests, **0 errors** |
+| `scripts/chaos.sh` on Docker Compose (5 containers, `SIGKILL` mid-traffic, restart) | 494k requests, **0 errors, 0 stale reads**, 709 retries |
 | Failure detection (SWIM) | node marked dead cluster-wide in ~0.4 s (test timing) / ~2 s (defaults) |
 | Re-replication after a death | every key back to 2 copies in ~0.75 s |
 | Node restarts with an empty store | gets exactly its share back, temporary copies handed off, in ~0.8 s |

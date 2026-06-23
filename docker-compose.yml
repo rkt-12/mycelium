@@ -44,6 +44,8 @@ services:
   load:
     image: mycelium
     profiles: ["load"]
-    entrypoint: ["mycelium-load"]
-    command: ["-seeds", *peers, "-retries", "1", "-duration", "40s"]
+    # Fixed flags live in the entrypoint: `docker compose run load <args>`
+    # replaces only `command`.
+    entrypoint: ["mycelium-load", "-seeds", *peers, "-retries", "1"]
+    command: ["-duration", "40s"]
     depends_on: [node1, node2, node3, node4, node5]
